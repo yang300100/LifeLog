@@ -40,6 +40,13 @@ class SettingsViewModel @Inject constructor(
     val apiModel = MutableStateFlow("")
     val apiTemperature = MutableStateFlow("1.0")
     val isSaved = MutableStateFlow(false)
+    val apiConfigError = MutableStateFlow<String?>(null)
+    val autoCloudAnalysisEnabled = MutableStateFlow(apiPreferences.isAutoCloudAnalysisEnabled())
+
+    fun setAutoCloudAnalysisEnabled(enabled: Boolean) {
+        apiPreferences.setAutoCloudAnalysisEnabled(enabled)
+        autoCloudAnalysisEnabled.value = enabled
+    }
 
     // 运行模式
     val isRealtimeMode = MutableStateFlow(false)
@@ -79,13 +86,17 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun saveApiConfig() {
-        apiPreferences.save(AIClient.ApiConfig(
-            baseUrl = apiBaseUrl.value,
-            apiKey = apiKey.value,
-            model = apiModel.value,
-            temperature = apiTemperature.value.toFloatOrNull() ?: 1.0f
-        ))
-        isSaved.value = true
+        isSaved.value = false
+        try {
+            apiPreferences.save(AIClient.ApiConfig(
+                baseUrl = apiBaseUrl.value.trim(), apiKey = apiKey.value,
+                model = apiModel.value.trim(), temperature = apiTemperature.value.toFloatOrNull() ?: 1.0f
+            ))
+            isSaved.value = true
+            apiConfigError.value = null
+        } catch (e: Exception) {
+            apiConfigError.value = e.message ?: "API 配置保存失败"
+        }
     }
 
     // ── 同伴配置 ──
@@ -114,17 +125,24 @@ class SettingsViewModel @Inject constructor(
 
     fun saveKimiKey(key: String) {
         val current = apiPreferences.getKimiConfig()
-        apiPreferences.saveKimiConfig(current.copy(apiKey = key))
-        kimiApiKey.value = key
+        try {
+            apiPreferences.saveKimiConfig(current.copy(apiKey = key))
+            kimiApiKey.value = key
+        } catch (e: Exception) {
+            apiConfigError.value = e.message ?: "Kimi 配置保存失败"
+        }
     }
 
     fun saveSeedreamConfig(key: String, baseUrl: String, model: String) {
-        apiPreferences.saveSeedreamConfig(
-            AIClient.ApiConfig(baseUrl = baseUrl, apiKey = key, model = model)
-        )
-        seedreamApiKey.value = key
-        seedreamBaseUrl.value = baseUrl
-        seedreamModel.value = model
+        try {
+            apiPreferences.saveSeedreamConfig(AIClient.ApiConfig(baseUrl = baseUrl.trim(), apiKey = key, model = model.trim()))
+            seedreamApiKey.value = key
+            seedreamBaseUrl.value = baseUrl
+            seedreamModel.value = model
+        } catch (e: Exception) {
+            isSaved.value = false
+            apiConfigError.value = e.message ?: "Seedream 配置保存失败"
+        }
     }
 
     // ── 角色文字描述 ──

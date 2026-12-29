@@ -240,7 +240,7 @@ class SeedreamGenerator @Inject constructor(
         return client.newCall(request).execute().use { response ->
             val responseBody = response.body?.string() ?: ""
             if (!response.isSuccessful) {
-                throw Exception("Seedream API ${response.code}: ${responseBody.take(300)}")
+                throw Exception("Seedream API ${response.code}")
             }
             responseBody
         }

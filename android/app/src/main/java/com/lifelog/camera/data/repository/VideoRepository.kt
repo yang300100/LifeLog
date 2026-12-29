@@ -1,5 +1,6 @@
 package com.lifelog.camera.data.repository
 
+import androidx.room.withTransaction
 import com.lifelog.camera.data.local.AppDatabase
 import com.lifelog.camera.data.local.StorageDayStats
 import com.lifelog.camera.data.local.entity.VideoClipEntity
@@ -7,7 +8,15 @@ import com.lifelog.camera.data.local.entity.ActivityLabelEntity
 import com.lifelog.camera.data.local.entity.CharacterStatsEntity
 import com.lifelog.camera.data.local.entity.SkillProficiencyEntity
 import com.lifelog.camera.data.local.entity.DiscoveredSkillEntity
+import com.lifelog.camera.data.local.entity.RpgAppliedClipEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,6 +28,36 @@ class VideoRepository @Inject constructor(
 ) {
     private val clipDao = db.videoClipDao()
     private val labelDao = db.activityLabelDao()
+    private val phoneIdLock = Mutex()
+    private var lastReservedPhoneId = 0L
+
+    suspend fun <T> inTransaction(block: suspend () -> T): T = db.withTransaction { block() }
+
+    /** Phone-generated clips use negative IDs; camera IDs stay positive. */
+    suspend fun allocatePhoneClipId(): Long = phoneIdLock.withLock {
+        lastReservedPhoneId = minOf(lastReservedPhoneId, clipDao.getMinPhoneId() ?: 0L) - 1L
+        lastReservedPhoneId
+    }
+
+    /** Commit only once; caller must reject an existing row for a different source. */
+    suspend fun registerSyncedClipIfAbsent(clip: VideoClipEntity): Boolean = db.withTransaction {
+        if (clipDao.insertIfAbsent(clip) != -1L) true
+        else clipDao.getById(clip.id)?.let { it.localPath == clip.localPath && it.fileName == clip.fileName && it.fileSize == clip.fileSize } == true
+    }
+
+    suspend fun replaceLabels(clipId: Long, labels: List<ActivityLabelEntity>) = db.withTransaction {
+        require(labels.all { it.clipId == clipId })
+        labelDao.deleteByClipId(clipId)
+        labelDao.insertAll(labels)
+    }
+
+    suspend fun hasRpgAnalysis(clipId: Long): Boolean = clipDao.hasRpgAnalysis(clipId)
+
+    suspend fun getRpgUnanalyzedClips(limit: Int): List<VideoClipEntity> = clipDao.getRpgUnanalyzedClips(limit)
+
+    suspend fun markRpgAnalyzed(clipId: Long) {
+        clipDao.markRpgApplied(RpgAppliedClipEntity(clipId))
+    }
 
     // ── 视频片段 ──
 
@@ -44,42 +83,57 @@ class VideoRepository @Inject constructor(
     suspend fun getClipById(id: Long): VideoClipEntity? = clipDao.getById(id)
 
     suspend fun deleteClip(clipId: Long, localPath: String) {
-        labelDao.deleteByClipId(clipId)
-        clipDao.deleteById(clipId)
-        // 删除源文件 + 转码产物（localPath 存的是 .mjpg，也要删同名 .mp4）
-        val base = localPath.removeSuffix(".mjpg").removeSuffix(".mp4")
-        File("$base.mjpg").delete()
-        File("$base.mp4").delete()
+        deleteSourceFilesOnly(listOf(clipId))
+        db.withTransaction {
+            labelDao.deleteByClipId(clipId)
+            clipDao.deleteById(clipId)
+        }
     }
 
     // ── 存储管理 ──
 
-    /** 按日期分组获取存储统计 */
-    suspend fun getStorageStatsByDay(): List<StorageDayStats> =
-        clipDao.getStorageStatsByDay()
+    private fun sourceFiles(clip: VideoClipEntity): Set<File> {
+        val base = clip.localPath.removeSuffix(".mjpg").removeSuffix(".mp4")
+        return setOf(File("$base.mjpg"), File("$base.mp4"))
+    }
 
-    /** 获取指定日期范围的 clips */
+    /** Physical bytes of both original and playback derivative. DB size is historical metadata. */
+    suspend fun getClipSourceBytes(clip: VideoClipEntity): Long = withContext(Dispatchers.IO) {
+        sourceFiles(clip).sumOf { if (it.isFile) it.length() else 0L }
+    }
+
+    suspend fun getStorageStatsByDay(): List<StorageDayStats> = withContext(Dispatchers.IO) {
+        val zone = ZoneId.systemDefault()
+        clipDao.getAll().groupBy { Instant.ofEpochMilli(it.capturedAt).atZone(zone).toLocalDate().toString() }
+            .map { (date, clips) ->
+                StorageDayStats(date, clips.flatMap { sourceFiles(it) }.toSet().sumOf { if (it.isFile) it.length() else 0L }, clips.size)
+            }.sortedByDescending { it.dateStr }
+    }
+
     suspend fun getClipsInRange(start: Long, end: Long): List<VideoClipEntity> =
         clipDao.getClipsInRange(start, end)
 
-    /** 仅删除视频源文件（.mjpg + .mp4），保留 DB 记录和分析结果 */
-    suspend fun deleteSourceFilesOnly(clipIds: List<Long>): Int {
+    /** Remove actual local sources but retain diary and analysis records. Missing is not a failure. */
+    suspend fun deleteSourceFilesOnly(clipIds: List<Long>): Int = withContext(Dispatchers.IO) {
         var deleted = 0
-        for (id in clipIds) {
+        val failures = mutableListOf<String>()
+        for (id in clipIds.distinct()) {
             val clip = clipDao.getById(id) ?: continue
-            val mjpg = File(clip.localPath)
-            val mp4 = File(clip.localPath.replace(".mjpg", ".mp4"))
-            if (mjpg.delete()) deleted++
-            mp4.delete()  // 可能不存在（旧文件或转码失败），不报错
+            var changed = false
+            for (file in sourceFiles(clip)) {
+                if (file.exists()) {
+                    if (file.delete()) changed = true
+                    else if (file.exists()) failures += file.name
+                }
+            }
+            if (sourceFiles(clip).none { it.exists() }) clipDao.markSourceDeleted(id)
+            if (changed) deleted++
         }
-        return deleted
+        if (failures.isNotEmpty()) throw IOException("部分文件未能删除：${failures.joinToString()}")
+        deleted
     }
 
-    /** 获取所有剪辑的总存储占用（字节） */
-    suspend fun getTotalStorageBytes(): Long {
-        val stats = clipDao.getStorageStatsByDay()
-        return stats.sumOf { it.totalBytes }
-    }
+    suspend fun getTotalStorageBytes(): Long = getStorageStatsByDay().sumOf { it.totalBytes }
 
     // ── AI 分析 ──
 

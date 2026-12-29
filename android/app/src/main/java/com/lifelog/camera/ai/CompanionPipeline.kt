@@ -226,10 +226,12 @@ class CompanionPipeline @Inject constructor(
         customSeedreamPrompt: String? = null,
         outputSize: String = "2k"
     ) {
+        if (job?.isActive == true) return
         val candidates = _candidates.value
         val selection = _kimiSelection.value
         if (candidates.isEmpty()) {
             CrashLogger.w(TAG, "Step3: 缺少数据, 请先运行 step1 + step2")
+            updateState(PipelineState.Error("请先生成候选位置"))
             return
         }
 
@@ -255,39 +257,41 @@ class CompanionPipeline @Inject constructor(
                     },
                     positionDesc = params.posDesc,
                     interactionDesc = params.interactionDesc,
-                    customPrompt = customSeedreamPrompt,  // null → generate() 自动构建含参考图的完整 prompt
+                    customPrompt = customSeedreamPrompt,
                     size = outputSize
-                ).getOrElse { e ->
-                    CrashLogger.e(TAG, "Seedream 生成失败: ${e.message}", e)
-                    null
-                }
+                ).getOrThrow()
+                check(resultUrl.isNotBlank()) { "生成接口未返回图像" }
 
-                // 下载结果 → 后处理 → 保存
-                val resultPath = if (resultUrl != null) {
-                    val outputFile = File(genDir!!, "final_result.png")
+                // Write to temporary files; no gallery success until an actual image is decoded
+                // and fully processed. Failures (including cancellation) remove partial outputs.
+                val outputFile = File(genDir!!, "final_result.png")
+                val download = File(genDir!!, "result.download.tmp")
+                val processedFile = File(genDir!!, "result.processed.tmp")
+                try {
+                    downloadFile(resultUrl, download)
+                    val rawBmp = BitmapFactory.decodeFile(download.absolutePath)
+                        ?: throw java.io.IOException("无法解码生成的图片")
                     try {
-                        downloadFile(resultUrl, outputFile)
                         updateState(PipelineState.PostProcessing)
-                        CrashLogger.i(TAG, "后处理开始: 色彩增强 + 高斯柔焦 + 胶片颗粒")
-                        val rawBmp = BitmapFactory.decodeFile(outputFile.absolutePath)
-                        if (rawBmp != null) {
-                            val processed = ImagePostProcessor.process(rawBmp)
-                            FileOutputStream(outputFile).use { out ->
-                                processed.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                        val processed = ImagePostProcessor.process(rawBmp)
+                        try {
+                            FileOutputStream(processedFile).use { out ->
+                                check(processed.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                    "无法保存生成的图片"
+                                }
+                                out.fd.sync()
                             }
-                            processed.recycle()
-                            rawBmp.recycle()
-                            CrashLogger.i(TAG, "后处理完成: 饱和度${ImagePostProcessor.saturationFactor} 柔焦r=${ImagePostProcessor.blurRadius} 颗粒${ImagePostProcessor.grainIntensity}")
-                        } else {
-                            CrashLogger.w(TAG, "后处理跳过: 无法解码下载的图片")
-                        }
-                        outputFile.absolutePath
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        CrashLogger.e(TAG, "后处理异常: ${e.message}", e)
-                        null
+                        } finally { processed.recycle() }
+                    } finally { rawBmp.recycle() }
+                    currentCoroutineContext().ensureActive()
+                    check(processedFile.length() > 0 && processedFile.renameTo(outputFile)) {
+                        "无法提交生成结果"
                     }
-                } else null
+                } finally {
+                    download.delete()
+                    processedFile.delete()
+                }
+                val resultPath = outputFile.absolutePath
 
                 // 保存
                 saveResults(
@@ -299,8 +303,8 @@ class CompanionPipeline @Inject constructor(
                 _annotatedBitmap.value?.recycle()
                 _annotatedBitmap.value = null
 
-                CrashLogger.i(TAG, "✅ 管线完成: $generationId → ${resultPath ?: "无结果"}")
-                updateState(PipelineState.Done(generationId, resultPath ?: ""))
+                CrashLogger.i(TAG, "✅ 管线完成: $generationId → $resultPath")
+                updateState(PipelineState.Done(generationId, resultPath))
 
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -540,8 +544,11 @@ class CompanionPipeline @Inject constructor(
         val request = okhttp3.Request.Builder().url(url).build()
         okClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw Exception("下载失败 ${response.code}")
-            response.body?.byteStream()?.use { input ->
-                FileOutputStream(file).use { output -> input.copyTo(output) }
+            val body = response.body ?: throw java.io.IOException("生成结果为空")
+            body.byteStream().use { input ->
+                FileOutputStream(file).use { output ->
+                    check(input.copyTo(output) > 0) { "生成结果为空" }
+                }
             }
         }
     }

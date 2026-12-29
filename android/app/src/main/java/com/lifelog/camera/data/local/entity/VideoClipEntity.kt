@@ -1,5 +1,6 @@
 package com.lifelog.camera.data.local.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -12,5 +13,7 @@ data class VideoClipEntity(
     val durationMs: Int,
     val localPath: String,
     val syncedAt: Long,
-    val analyzed: Boolean = false
+    val analyzed: Boolean = false,
+    @ColumnInfo(defaultValue = "1") val captureTimeEstimated: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val sourceDeleted: Boolean = false
 )

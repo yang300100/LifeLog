@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
+import android.util.AtomicFile
 import com.google.gson.GsonBuilder
 import com.lifelog.camera.data.model.*
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -190,10 +191,18 @@ class CompanionStorage @Inject constructor(
 
     fun saveMeta(generationId: String, meta: CompanionMeta) {
         val file = File(getGenerationDir(generationId), "meta.json")
+        writeGenerationJson(file, gson.toJson(meta))
+    }
+
+    private fun writeGenerationJson(file: File, content: String) {
+        val atomic = AtomicFile(file)
+        val stream = atomic.startWrite()
         try {
-            file.writeText(gson.toJson(meta))
+            stream.write(content.toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(stream)
         } catch (e: Exception) {
-            Log.e(TAG, "保存 meta 失败", e)
+            atomic.failWrite(stream)
+            throw e
         }
     }
 
@@ -201,7 +210,7 @@ class CompanionStorage @Inject constructor(
         val file = File(getGenerationDir(generationId), "meta.json")
         if (!file.exists()) return null
         return try {
-            gson.fromJson(file.readText(), CompanionMeta::class.java)
+            gson.fromJson(AtomicFile(file).openRead().bufferedReader().use { it.readText() }, CompanionMeta::class.java)
         } catch (e: Exception) {
             Log.e(TAG, "加载 meta 失败", e)
             null
@@ -219,7 +228,7 @@ class CompanionStorage @Inject constructor(
             val metaFile = File(dir, "meta.json")
             if (!metaFile.exists()) return@mapNotNull null
             try {
-                val meta = gson.fromJson(metaFile.readText(), CompanionMeta::class.java)
+                val meta = gson.fromJson(AtomicFile(metaFile).openRead().bufferedReader().use { it.readText() }, CompanionMeta::class.java)
                 // 过滤掉错误/未完成状态
                 if (meta.status != "done") return@mapNotNull null
                 // 新管线用 final_result.png, 旧管线用 03_final_composite.png
@@ -250,18 +259,14 @@ class CompanionStorage @Inject constructor(
 
     fun savePipelineResult(generationId: String, result: PipelineResult) {
         val file = File(getGenerationDir(generationId), "pipeline_result.json")
-        try {
-            file.writeText(gson.toJson(result))
-        } catch (e: Exception) {
-            Log.e(TAG, "保存管线结果失败", e)
-        }
+        writeGenerationJson(file, gson.toJson(result))
     }
 
     fun loadPipelineResult(generationId: String): PipelineResult? {
         val file = File(getGenerationDir(generationId), "pipeline_result.json")
         if (!file.exists()) return null
         return try {
-            gson.fromJson(file.readText(), PipelineResult::class.java)
+            gson.fromJson(AtomicFile(file).openRead().bufferedReader().use { it.readText() }, PipelineResult::class.java)
         } catch (e: Exception) {
             Log.e(TAG, "加载管线结果失败", e)
             null

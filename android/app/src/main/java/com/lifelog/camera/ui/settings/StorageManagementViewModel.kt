@@ -83,7 +83,10 @@ class StorageManagementViewModel @Inject constructor(
                         val start = cal.timeInMillis
                         cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
                         val end = cal.timeInMillis - 1
-                        _expandedClips.value = repository.getClipsInRange(start, end)
+                        val clips = repository.getClipsInRange(start, end).map {
+                            it.copy(fileSize = repository.getClipSourceBytes(it))
+                        }
+                        if (_expandedDate.value == dateStr) _expandedClips.value = clips
                     }
                 } catch (e: Exception) {
                     CrashLogger.e("StorageVM", "加载日期片段失败: $dateStr", e)
@@ -111,7 +114,10 @@ class StorageManagementViewModel @Inject constructor(
                     val start = cal.timeInMillis
                     cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
                     val end = cal.timeInMillis - 1
-                    _expandedClips.value = repository.getClipsInRange(start, end)
+                    val clips = repository.getClipsInRange(start, end).map {
+                        it.copy(fileSize = repository.getClipSourceBytes(it))
+                    }
+                    if (_expandedDate.value == dateStr) _expandedClips.value = clips
                 }
             } catch (e: Exception) {
                 CrashLogger.e("StorageVM", "刷新展开列表失败", e)
@@ -123,13 +129,14 @@ class StorageManagementViewModel @Inject constructor(
     fun deleteSingleSourceFile(clip: VideoClipEntity) {
         viewModelScope.launch {
             try {
-                repository.deleteSourceFilesOnly(listOf(clip.id))
-                _toastMessage.emit("已删除 ${clip.fileName} 的源文件")
-                refresh()
-                refreshExpandedClips()
+                val deleted = repository.deleteSourceFilesOnly(listOf(clip.id))
+                _toastMessage.emit(if (deleted > 0) "已删除 ${clip.fileName} 的源文件" else "源文件已不存在")
             } catch (e: Exception) {
                 CrashLogger.e("StorageVM", "删除源文件失败", e)
                 _toastMessage.emit("删除失败: ${e.message}")
+            } finally {
+                refresh()
+                refreshExpandedClips()
             }
         }
     }
@@ -155,13 +162,15 @@ class StorageManagementViewModel @Inject constructor(
 
                 val clips = repository.getClipsInRange(start, end)
                 val deleted = repository.deleteSourceFilesOnly(clips.map { it.id })
-                _toastMessage.emit("已删除 $dateStr 的 ${deleted} 个源文件")
+                _toastMessage.emit("已清理 $dateStr 的 ${deleted} 个视频源文件")
                 _expandedDate.value = null
                 _expandedClips.value = emptyList()
-                refresh()
             } catch (e: Exception) {
                 CrashLogger.e("StorageVM", "删除当天源文件失败", e)
                 _toastMessage.emit("删除失败: ${e.message}")
+            } finally {
+                refresh()
+                refreshExpandedClips()
             }
         }
     }
@@ -191,13 +200,14 @@ class StorageManagementViewModel @Inject constructor(
                     val clips = repository.getClipsInRange(start, end)
                     totalDeleted += repository.deleteSourceFilesOnly(clips.map { it.id })
                 }
-                _toastMessage.emit("已删除全部 ${totalDeleted} 个源文件")
-                refresh()
+                _toastMessage.emit("已清理 ${totalDeleted} 个视频源文件")
             } catch (e: Exception) {
                 CrashLogger.e("StorageVM", "删除全部源文件失败", e)
                 _toastMessage.emit("删除失败: ${e.message}")
             } finally {
                 _isLoading.value = false
+                refresh()
+                refreshExpandedClips()
             }
         }
     }

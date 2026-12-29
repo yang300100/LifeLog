@@ -23,6 +23,10 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.lifelog.camera.util.CrashLogger
+import com.lifelog.camera.data.repository.VideoRepository
+import com.lifelog.camera.data.local.entity.VideoClipEntity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -37,7 +41,8 @@ import javax.inject.Singleton
 
 @Singleton
 class BleFileTransfer @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val repository: VideoRepository
 ) {
     companion object {
         private const val TAG = "BleXfer"
@@ -157,9 +162,15 @@ class BleFileTransfer @Inject constructor(
         return null // OK
     }
 
-    suspend fun startSync(videoDir: File): Result<Int> = withContext(Dispatchers.IO) {
+    private val syncMutex = Mutex()
+
+    suspend fun startSync(videoDir: File): Result<Int> = syncMutex.withLock { syncUnlocked(videoDir) }
+
+    private suspend fun syncUnlocked(videoDir: File): Result<Int> = withContext(Dispatchers.IO) {
+        val handoff = SyncHandoff(videoDir, ::decodeFrame)
         try {
             CrashLogger.i(TAG, "startSync 开始, videoDir=${videoDir.absolutePath}")
+            var transferred = recoverPending(handoff)
             val error = checkReady()
             if (error != null) {
                 CrashLogger.w(TAG, "权限检查失败: $error")
@@ -194,12 +205,11 @@ class BleFileTransfer @Inject constructor(
             CrashLogger.i(TAG, "获取文件列表: ${files.size} 个文件")
             if (files.isEmpty()) {
                 sendSyncDone(0)
-                _state.value = SyncState.Done(0)
+                _state.value = SyncState.Done(transferred)
                 disconnect()
-                return@withContext Result.success(0)
+                return@withContext Result.success(transferred)
             }
 
-            var transferred = 0
             // 还原每个文件的真实录制时间：新固件在列表里带相对年龄(秒)，
             // 老固件没有就按 5 分钟拍摄间隔从新到旧估算
             val now = System.currentTimeMillis()
@@ -207,7 +217,7 @@ class BleFileTransfer @Inject constructor(
             val capMap = HashMap<Long, Long>(files.size)
             for (f in files) {
                 capMap[f.id] = if (f.ageS >= 0) now - f.ageS * 1000
-                               else now - (maxId - f.id) * 300_000L
+                               else now - (maxId - f.id) * (cachedDeviceInfo?.interval?.toLong() ?: 300_000L)
             }
             lastCapturedAt = capMap
             val withAge = files.count { it.ageS >= 0 }
@@ -216,41 +226,32 @@ class BleFileTransfer @Inject constructor(
             CrashLogger.i(TAG, "录制时间: ${withAge}/${files.size} 精确 | " +
                 (if (first != null) "首文件 id=${first.id} ageS=${first.ageS} capturedAt=${capMap[first.id]}" else "无文件"))
 
-            // lastContiguous = 连续成功前缀；successIds = 所有成功文件（含不连续）。
+            // ACK 只推进连续、已经提交的文件前缀。
             // 补考通过后前沿可以越过它推进，已成功文件不会下周冤枉重传
-            var lastContiguous = files.first().id - 1
-            val successIds = sortedSetOf<Long>()
+            val ack = ContiguousAck(files.minOf { it.id } - 1)
             val failedEntries = mutableListOf<FileEntry>()
 
-            suspend fun reportProgressIfAdvanced() {
-                var advanced = false
-                while (successIds.contains(lastContiguous + 1)) {
-                    lastContiguous++
-                    advanced = true
-                }
-                if (advanced) {
-                    // 每推进一次立刻告诉设备（固件顺带删除已同步文件），
-                    // 不等会话结束 —— 防止会话中断时已传完的文件下周重传
-                    writeCommandAndWait("""{"cmd":"progress","last_id":$lastContiguous}""")
+            suspend fun reportProgressIfAdvanced(id: Long) {
+                if (ack.commit(id)) {
+                    writeCommandAndWait("""{"cmd":"progress","last_id":${ack.frontier}}""")
                 }
             }
 
-            for ((idx, entry) in files.withIndex()) {
+            for ((idx, entry) in files.sortedBy { it.id }.withIndex()) {
                 _state.value = SyncState.Syncing(idx + 1, files.size)
                 CrashLogger.i(TAG, "拉取文件 ${idx + 1}/${files.size}: id=${entry.id}, size=${entry.size}")
-                var result = pullFile(entry, videoDir)
+                var result = transferAndCommit(entry, handoff, capMap)
                 if (result == PullResult.Stalled) {
                     // 下行通知通道连接级楔死：断开重连刷新两端链路状态，
                     // pullFile 会自动从磁盘已有的 offset 续传，不浪费已收数据
                     CrashLogger.w(TAG, "文件 ${entry.id} 连接楔死，断开重连后续传")
                     if (reconnect()) {
-                        result = pullFile(entry, videoDir)
+                        result = transferAndCommit(entry, handoff, capMap)
                     }
                 }
                 if (result == PullResult.Success) {
                     transferred++
-                    successIds.add(entry.id)
-                    reportProgressIfAdvanced()
+                    reportProgressIfAdvanced(entry.id)
                 } else {
                     CrashLogger.w(TAG, "文件 ${entry.id} 拉取失败(${result})，本次会话稍后备考")
                     failedEntries.add(entry)
@@ -265,14 +266,13 @@ class BleFileTransfer @Inject constructor(
                 CrashLogger.i(TAG, "开始补考: ${retryList.size} 个文件")
                 for (entry in retryList) {
                     CrashLogger.i(TAG, "补考文件: id=${entry.id}, size=${entry.size}")
-                    var result = pullFile(entry, videoDir)
+                    var result = transferAndCommit(entry, handoff, capMap)
                     if (result == PullResult.Stalled && reconnect()) {
-                        result = pullFile(entry, videoDir)
+                        result = transferAndCommit(entry, handoff, capMap)
                     }
                     if (result == PullResult.Success) {
                         transferred++
-                        successIds.add(entry.id)
-                        reportProgressIfAdvanced()
+                        reportProgressIfAdvanced(entry.id)
                     } else {
                         CrashLogger.w(TAG, "文件 ${entry.id} 补考仍失败(${result})，留待下次同步")
                     }
@@ -284,12 +284,18 @@ class BleFileTransfer @Inject constructor(
             if (hasPendingConfig.value) {
                 flushPendingConfig()
             }
-            sendSyncDone(lastContiguous)
-            _state.value = SyncState.Done(transferred)
-            CrashLogger.i(TAG, "同步完成: $transferred 个文件")
+            sendSyncDone(ack.frontier)
+            val partial = ack.frontier < files.maxOf { it.id }
+            if (partial) {
+                _state.value = SyncState.Error("同步不完整，未确认缺失文件，将在下次重试")
+            } else _state.value = SyncState.Done(transferred)
+            CrashLogger.i(TAG, "同步完成: $transferred 个文件，仍有缺口=$partial")
             disconnect()
             Result.success(transferred)
 
+        } catch (e: CancellationException) {
+            disconnect()
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "sync failed", e)
             CrashLogger.e(TAG, "同步异常: ${e.message}", e)
@@ -570,42 +576,30 @@ class BleFileTransfer @Inject constructor(
     private suspend fun requestFileList(): List<FileEntry>? {
         val allFiles = mutableListOf<FileEntry>()
         var nextFrom = 0L
-        var totalNew = Int.MAX_VALUE
-
-        while (allFiles.size < totalNew) {
-            val jsonCmd = if (nextFrom > 0) """{"cmd":"list","from":$nextFrom}""" else """{"cmd":"list"}"""
-            CrashLogger.i(TAG, "发送 list 命令... from=$nextFrom")
-            writeCommand(jsonCmd)
+        var expectedTotal: Int? = null
+        while (true) {
+            val command = if (nextFrom > 0) """{"cmd":"list","from":$nextFrom}""" else """{"cmd":"list"}"""
+            if (!writeCommandAndWait(command)) return null
             delay(300)
-
-            val data = gattRead(CHAR_FILE_INDEX)
-            if (data == null || data.isEmpty()) {
-                CrashLogger.w(TAG, "list 读取失败！GATT Read 返回空 (from=$nextFrom)")
-                return if (allFiles.isEmpty()) null else allFiles  // 已有部分结果
+            val data = gattRead(CHAR_FILE_INDEX) ?: return null
+            val response = try { org.json.JSONObject(String(data, Charsets.UTF_8)) } catch (_: Exception) { return null }
+            val from = response.optLong("from", -1L)
+            val total = response.optInt("new_count", -1)
+            if (response.optString("status") != "ready" || from < 0 || total < 0) return null
+            if (expectedTotal == null) { expectedTotal = total; nextFrom = from }
+            if (total != expectedTotal || from != nextFrom) return null
+            val page = response.optJSONArray("files") ?: return null
+            for (i in 0 until page.length()) {
+                val item = page.optJSONObject(i) ?: return null
+                val id = item.optLong("id", -1L)
+                val size = item.optLong("size", -1L)
+                if (id != nextFrom + 1 || size < 0 || allFiles.size >= total) return null
+                allFiles.add(FileEntry(id, size, item.optLong("age", -1L)))
+                nextFrom = id
             }
-
-            val json = String(data, Charsets.UTF_8)
-            CrashLogger.i(TAG, "读到 list 响应(${data.size}B): ${json.take(200)}")
-            val page = parseFileIndexJson(json)
-            CrashLogger.i(TAG, "解析出 ${page.size} 个文件 (off=${nextFrom})")
-
-            if (page.isEmpty()) break
-
-            // 首次读取时记下总新文件数，后续分页以此判断是否还需拉
-            if (totalNew == Int.MAX_VALUE) {
-                totalNew = "\"new_count\":(\\d+)".toRegex().find(json)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: page.size
-            }
-
-            allFiles.addAll(page)
-            nextFrom = page.maxOf { it.id }
-
-            // 一页装不满 = 所有文件已列完
-            if (page.size < 10) break
+            if (allFiles.size == total) return allFiles
+            if (page.length() == 0) return null
         }
-
-        CrashLogger.i(TAG, "文件列表拉取完成: 共 ${allFiles.size} 个文件 ($totalNew 新)")
-        return allFiles
     }
 
     @SuppressLint("MissingPermission")
@@ -624,50 +618,14 @@ class BleFileTransfer @Inject constructor(
         return withTimeoutOrNull(timeoutMs) { deferred.await() }
     }
 
-    private fun parseFileIndexJson(json: String): List<FileEntry> {
-        val result = mutableListOf<FileEntry>()
-        val filesStart = json.indexOf("\"files\":[")
-        if (filesStart < 0) return result
-
-        var pos = filesStart + 9
-        while (pos < json.length) {
-            if (json[pos] == ']') break
-            val idStart = json.indexOf("\"id\":", pos)
-            if (idStart < 0) break
-            val idEnd = json.indexOfAny(charArrayOf(',', '}'), idStart + 5)
-            val id = json.substring(idStart + 5, idEnd).trim().toLongOrNull() ?: break
-
-            val szStart = json.indexOf("\"size\":", idEnd)
-            if (szStart < 0) break
-            val szEnd = json.indexOfAny(charArrayOf(',', '}'), szStart + 7)
-            val size = json.substring(szStart + 7, szEnd).trim().toLongOrNull() ?: break
-
-            // 可选年龄字段（秒）：新固件提供，用于还原真实录制时间
-            var ageS = -1L
-            val entryEnd = json.indexOf('}', szEnd)
-            val ageStart = json.indexOf("\"age\":", szEnd)
-            if (entryEnd > 0 && ageStart in (szEnd + 1) until entryEnd) {
-                val ageEnd = json.indexOfAny(charArrayOf(',', '}'), ageStart + 6)
-                if (ageEnd > 0) {
-                    ageS = json.substring(ageStart + 6, ageEnd).trim().toLongOrNull() ?: -1L
-                }
-            }
-
-            result.add(FileEntry(id, size, ageS))
-            pos = json.indexOf('{', szEnd)
-            if (pos < 0) break
-        }
-        return result
-    }
-
     @SuppressLint("MissingPermission")
-    private suspend fun pullFile(entry: FileEntry, videoDir: File): PullResult {
-        val file = File(videoDir, "clip_%06d.mjpg".format(entry.id))
+    private suspend fun pullFile(entry: FileEntry, file: File): PullResult {
+        if (entry.size <= 0) return PullResult.Failed
         var result = PullResult.Failed
 
         // 幂等短路：磁盘上已有完整文件就直接算成功
         // （上次传完但 progress 丢失的场景，跳过整段重传）
-        if (file.exists() && file.length() == entry.size) {
+        if (file.exists() && SyncHandoff.validMjpeg(file, entry.size)) {
             CrashLogger.i(TAG, "文件 ${entry.id} 已在磁盘且完整，跳过传输")
             return PullResult.Success
         }
@@ -716,7 +674,7 @@ class BleFileTransfer @Inject constructor(
                     chunkCount++
 
                     // 控制消息检测：EOF JSON 以 '{' 开头，必须在解析 dataLen 之前识别
-                    if (raw.size < 10 || raw[0] == '{'.code.toByte()) {
+                    if (raw.size < 10 || isEofMessage(raw)) {
                         val s = String(raw, Charsets.UTF_8)
                         if (s.contains("\"eof\"") && offset < entry.size) {
                             // 固件已读到文件尾但本地有缺口 → 重拉补齐
@@ -747,7 +705,8 @@ class BleFileTransfer @Inject constructor(
                     val dataLen = ((raw[8].toInt() and 0xFF) or
                             ((raw[9].toInt() and 0xFF) shl 8))
 
-                    if (10 + dataLen > raw.size) {
+                    val chunkId = (0..3).sumOf { (raw[it].toLong() and 0xff) shl (it * 8) }
+                    if (chunkId != entry.id || dataLen <= 0 || offset + dataLen > entry.size || 10 + dataLen != raw.size) {
                         CrashLogger.w(TAG, "块长度异常: dataLen=$dataLen raw=${raw.size} offset=$offset")
                         continue
                     }
@@ -789,11 +748,7 @@ class BleFileTransfer @Inject constructor(
                             continue
                         }
                         // 和通知通道相同的块格式解析
-                        if (raw[0] == '{'.code.toByte()) {
-                            val s = String(raw, Charsets.UTF_8)
-                            if (s.contains("\"eof\"")) continue  // EOF 时重读下一个块
-                            continue
-                        }
+                        if (isEofMessage(raw)) continue // EOF 时重读下一个块
                         if (raw.size < 10) continue
                         val chunkOffset = ((raw[4].toInt() and 0xFF).toLong()) or
                                 (((raw[5].toInt() and 0xFF).toLong()) shl 8) or
@@ -801,7 +756,8 @@ class BleFileTransfer @Inject constructor(
                                 (((raw[7].toInt() and 0xFF).toLong()) shl 24)
                         val dataLen = ((raw[8].toInt() and 0xFF) or
                                 ((raw[9].toInt() and 0xFF) shl 8))
-                        if (10 + dataLen > raw.size || chunkOffset != offset) continue
+                        val chunkId = (0..3).sumOf { (raw[it].toLong() and 0xff) shl (it * 8) }
+                        if (chunkId != entry.id || dataLen <= 0 || offset + dataLen > entry.size || 10 + dataLen != raw.size || chunkOffset != offset) continue
                         fos.write(raw, 10, dataLen)
                         offset += dataLen
                         chunkCount++
@@ -814,9 +770,10 @@ class BleFileTransfer @Inject constructor(
                         (if (resumeFrom > 0) " (续传自${resumeFrom})" else "") +
                         (if (failed) " (失败)" else ""))
                 // 只有字节数完整才算成功 —— 残缺文件绝不能落库
-                result = if (!failed && offset >= entry.size) PullResult.Success else PullResult.Failed
+                fos.fd.sync()
+                result = if (!failed && offset == entry.size && SyncHandoff.validMjpeg(file, entry.size)) PullResult.Success else PullResult.Failed
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             Log.e(TAG, "pull failed", e)
         }
 
@@ -826,6 +783,77 @@ class BleFileTransfer @Inject constructor(
             file.delete()
         }
         return result
+    }
+
+    private fun isEofMessage(raw: ByteArray): Boolean {
+        // Numeric file IDs can themselves begin with '{'; only a real JSON EOF is control data.
+        if (raw.isEmpty() || raw[0] != '{'.code.toByte()) return false
+        return try { org.json.JSONObject(String(raw, Charsets.UTF_8)).optBoolean("eof", false) }
+        catch (_: Exception) { false }
+    }
+
+    private fun decodeFrame(jpeg: ByteArray): Boolean {
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = 8 }) ?: return false
+        return try { bitmap.width > 0 && bitmap.height > 0 } finally { bitmap.recycle() }
+    }
+
+    private suspend fun recoverPending(handoff: SyncHandoff): Int {
+        var recovered = 0
+        for (entry in handoff.pending()) {
+            if (commitReady(entry, handoff)) recovered++
+        }
+        return recovered
+    }
+
+    private suspend fun commitReady(entry: SyncHandoff.Entry, handoff: SyncHandoff): Boolean {
+        val final = handoff.finalFile(entry.id)
+        val existing = repository.getClipById(entry.id)
+        if (existing != null) {
+            if (existing.localPath != final.absolutePath || existing.fileSize != entry.size || existing.fileName != final.name) return false
+            if (existing.sourceDeleted) {
+                handoff.completed(entry.id)
+                return true
+            }
+        }
+        if (!handoff.finalize(entry)) return false
+        val saved = repository.registerSyncedClipIfAbsent(VideoClipEntity(
+            id = entry.id, fileName = final.name, capturedAt = entry.capturedAt,
+            fileSize = entry.size, durationMs = entry.durationMs, localPath = final.absolutePath,
+            syncedAt = System.currentTimeMillis(), captureTimeEstimated = entry.estimated
+        ))
+        if (saved) handoff.completed(entry.id)
+        return saved
+    }
+
+    private suspend fun transferAndCommit(entry: FileEntry, handoff: SyncHandoff, capMap: Map<Long, Long>): PullResult {
+        if (entry.id <= 0 || entry.size <= 0) return PullResult.Failed
+        val final = handoff.finalFile(entry.id)
+        val existing = repository.getClipById(entry.id)
+        if (existing != null) {
+            if (existing.localPath != final.absolutePath || existing.fileSize != entry.size || existing.fileName != final.name) return PullResult.Failed
+            // Only explicit source deletion can justify acknowledging an absent local file.
+            if (existing.sourceDeleted || SyncHandoff.validMjpeg(final, entry.size, ::decodeFrame)) return PullResult.Success
+        }
+        val pending = handoff.readEntry(entry.id)
+        if (pending != null) {
+            if (pending.size != entry.size) return PullResult.Failed
+            if (commitReady(pending, handoff)) return PullResult.Success
+            // Marker may survive an interrupted filesystem operation; retry missing payload, retain capture metadata.
+        }
+        val source = if (SyncHandoff.validMjpeg(final, entry.size, ::decodeFrame)) final else handoff.partialFile(entry.id)
+        if (source != final) {
+            val result = pullFile(entry, source)
+            if (result != PullResult.Success) return result
+        }
+        val meta = pending ?: SyncHandoff.Entry(entry.id, entry.size,
+            existing?.capturedAt ?: capMap.getValue(entry.id), existing?.captureTimeEstimated ?: (entry.ageS < 0),
+            existing?.durationMs ?: cachedDeviceInfo?.videoDuration ?: 5000)
+        if (!SyncHandoff.validMjpeg(source, entry.size, ::decodeFrame)) {
+            if (source != final) source.delete() // staging only; the camera still retains its copy
+            return PullResult.Failed
+        }
+        return if (handoff.prepare(meta, source) && commitReady(meta, handoff)) PullResult.Success else PullResult.Failed
     }
 
     /** 发送手机本地时间（epoch 毫秒）给固件，用于校准日期文件名和时间戳 */

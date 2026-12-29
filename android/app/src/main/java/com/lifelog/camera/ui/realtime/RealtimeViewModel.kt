@@ -3,6 +3,7 @@ package com.lifelog.camera.ui.realtime
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lifelog.camera.ai.AnalysisManager
+import com.lifelog.camera.ai.ApiPreferences
 import com.lifelog.camera.ble.BleFileTransfer
 import com.lifelog.camera.data.local.entity.CharacterStatsEntity
 import com.lifelog.camera.data.local.entity.SkillProficiencyEntity
@@ -10,6 +11,10 @@ import com.lifelog.camera.data.local.entity.DiscoveredSkillEntity
 import com.lifelog.camera.data.repository.VideoRepository
 import com.lifelog.camera.util.TimeUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.io.File
@@ -19,7 +24,8 @@ import javax.inject.Inject
 class RealtimeViewModel @Inject constructor(
     private val repository: VideoRepository,
     private val analysisManager: AnalysisManager,
-    private val bleTransfer: BleFileTransfer
+    private val bleTransfer: BleFileTransfer,
+    private val apiPreferences: ApiPreferences
 ) : ViewModel() {
 
     data class RpgState(
@@ -44,10 +50,16 @@ class RealtimeViewModel @Inject constructor(
         "%d月%d日".format(cal.get(java.util.Calendar.MONTH) + 1, cal.get(java.util.Calendar.DAY_OF_MONTH))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
-    fun goToPrevDay() { _selectedDate.update { it - 86400000L } }
+    private fun offsetDay(dayStart: Long, days: Int): Long =
+        java.util.Calendar.getInstance().apply {
+            timeInMillis = dayStart
+            add(java.util.Calendar.DAY_OF_MONTH, days)
+        }.timeInMillis
+
+    fun goToPrevDay() { _selectedDate.update { offsetDay(it, -1) } }
     fun goToNextDay() {
         val today = TimeUtils.getDayStart()
-        _selectedDate.update { minOf(it + 86400000L, today) }  // 不能超过今天
+        _selectedDate.update { minOf(offsetDay(it, 1), today) }  // 不能超过今天
     }
     fun goToToday() { _selectedDate.update { TimeUtils.getDayStart() } }
 
@@ -73,17 +85,17 @@ class RealtimeViewModel @Inject constructor(
         "outdoor" to "🚶", "walk" to "🚶", "other" to "📌", "uncertain" to "❓"
     )
 
-    // 事件日志（按选定日期过滤，旧日期标签可能为空）
+    // 日期变化时同时切换视频、标签和属性对应的查询，取消旧日期订阅。
+    @OptIn(ExperimentalCoroutinesApi::class)
     val eventLogItems: StateFlow<List<com.lifelog.camera.ui.components.EventLogData>> =
-        combine(
-            repository.getAllClipsFlow(),
-            repository.getLabelsByDateFlow(TimeUtils.getDayStart(), TimeUtils.getDayEnd()),
-            repository.getTodayStatsFlow(TimeUtils.getDayStart(), TimeUtils.getDayEnd()),
-            _selectedDate
-        ) { allClips, labels, statsList, dayStart ->
-            // 预建 Map：O(1) 查找替代 O(n) find
+        _selectedDate.flatMapLatest { dayStart ->
             val todayStart = dayStart
-            val todayEnd = dayStart + 86400000L - 1
+            val todayEnd = offsetDay(dayStart, 1) - 1
+            combine(
+                repository.getAllClipsFlow(),
+                repository.getLabelsByDateFlow(todayStart, todayEnd),
+                repository.getTodayStatsFlow(todayStart, todayEnd)
+            ) { allClips, labels, statsList ->
             val labelByClipId = labels.associateBy { it.clipId }
             val statsByClipId = statsList.associateBy { it.clipId }
 
@@ -99,7 +111,7 @@ class RealtimeViewModel @Inject constructor(
 
             todayClips.map { clip ->
                 val cal = java.util.Calendar.getInstance().apply { timeInMillis = clip.capturedAt }
-                val time = "%02d:%02d".format(
+                val time = (if (clip.captureTimeEstimated) "≈" else "") + "%02d:%02d".format(
                     cal.get(java.util.Calendar.HOUR_OF_DAY),
                     cal.get(java.util.Calendar.MINUTE)
                 )
@@ -132,16 +144,16 @@ class RealtimeViewModel @Inject constructor(
                         onClick = {}
                     )
                 } else if (label != null) {
-                    // 有标签无状态：显示活动描述
+                    // 有日记标签但尚无 RPG 属性：保留描述，不能误报 RPG 已完成。
                     val emoji = categoryEmoji[label.category.lowercase()] ?: "📌"
                     com.lifelog.camera.ui.components.EventLogData(
                         time = time, emoji = emoji,
                         description = label.description,
-                        skillExpText = null,
+                        skillExpText = "RPG 待分析",
                         statChanges = null,
                         clipId = clip.id,
                         localPath = clip.localPath,
-                        isAnalyzed = true,
+                        isAnalyzed = false,
                         onClick = {}
                     )
                 } else {
@@ -157,6 +169,7 @@ class RealtimeViewModel @Inject constructor(
                         onClick = {}
                     )
                 }
+            }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -237,26 +250,44 @@ class RealtimeViewModel @Inject constructor(
     fun onPhoneVideoCaptured(mp4File: File) {
         viewModelScope.launch {
             try {
-                val videoDir = repository.getVideoDir()
-                val nextId = repository.getMaxId() + 1
-                val savedName = "clip_%04d.mp4".format(nextId)
-                val savedFile = java.io.File(videoDir, savedName)
-                mp4File.copyTo(savedFile, overwrite = true)
-
-                val entity = com.lifelog.camera.data.local.entity.VideoClipEntity(
-                    id = nextId,
-                    fileName = savedName,
-                    capturedAt = System.currentTimeMillis(),
-                    fileSize = savedFile.length(),
-                    durationMs = 5000,
-                    localPath = savedFile.absolutePath,
-                    syncedAt = System.currentTimeMillis()
-                )
-                repository.saveClip(entity)
-                mp4File.delete()
-                // 实时模式自动触发 RPG 分析
-                startRpgAnalysis()
-            } catch (_: Exception) {}
+                withContext(Dispatchers.IO) {
+                    check(mp4File.isFile && mp4File.length() > 0) { "拍摄视频为空" }
+                    val videoDir = repository.getVideoDir()
+                    val nextId = repository.allocatePhoneClipId()
+                    val savedName = "phone_${nextId}.mp4"
+                    val savedFile = File(videoDir, savedName)
+                    val duration = android.media.MediaMetadataRetriever().let { retriever ->
+                        try {
+                            retriever.setDataSource(mp4File.absolutePath)
+                            retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: 0
+                        } finally { retriever.release() }
+                    }
+                    check(!savedFile.exists()) { "视频文件名冲突" }
+                    // Never overwrite another clip; the camera's source file is retained
+                    // unless the destination is complete and the database write succeeds.
+                    mp4File.copyTo(savedFile, overwrite = false)
+                    check(savedFile.length() == mp4File.length()) { "视频复制不完整" }
+                    val now = System.currentTimeMillis()
+                    val entity = com.lifelog.camera.data.local.entity.VideoClipEntity(
+                        id = nextId,
+                        fileName = savedName,
+                        capturedAt = now,
+                        fileSize = savedFile.length(),
+                        durationMs = duration,
+                        localPath = savedFile.absolutePath,
+                        syncedAt = now
+                    )
+                    repository.saveClip(entity)
+                    mp4File.delete()
+                }
+                if (apiPreferences.isAutoCloudAnalysisEnabled()) startRpgAnalysis()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                com.lifelog.camera.util.CrashLogger.e("RealtimeVM", "保存手机视频失败（保留原文件）", e)
+                _state.update { it.copy(analysisMsg = "保存视频失败：${e.message}") }
+            }
         }
     }
 

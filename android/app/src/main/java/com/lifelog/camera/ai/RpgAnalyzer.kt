@@ -22,7 +22,7 @@ object RpgAnalyzer {
 
     /** 构建 RPG 模式的 System Prompt */
     fun buildSystemPrompt(): String = buildString {
-        append("你是用户的「人生 RPG 状态引擎」。用户胸前佩戴摄像头，每 2 分钟拍摄短视频。")
+        append("你是用户的「人生 RPG 状态引擎」。请根据已授权的视频片段分析。")
         append("请根据画面分析用户状态变化，返回属性变化量（delta）而非绝对值。\n\n")
         append("规则：\n")
         append("- 返回变化量(delta)：正数=增加，负数=减少，0=不变\n")
@@ -57,7 +57,7 @@ object RpgAnalyzer {
         append("    \"category\": \"work/eat/sport/transport/sleep/home/outdoor/other\",\n")
         append("    \"stats_delta\": {\"hp\": -2, \"mp\": -3, \"mood\": -1, \"mastery\": 2},\n")
         append("    \"skills\": [{\"name\": \"programming\", \"display\": \"编程\", \"exp_gain\": 8}],\n")
-        append("    （技能合并：同类归一个，如 gaming 不拆 gaming_news）\n")
+
         append("    \"new_skills\": [\"coffee_brewing\"]\n")
         append("  }]\n")
         append("}")
@@ -76,18 +76,18 @@ object RpgAnalyzer {
 
             for (i in 0 until arr.length()) {
                 val item = arr.getJSONObject(i)
-                val statsObj = item.optJSONObject("stats_delta") ?: item.optJSONObject("stats") ?: JSONObject()
+                val statsObj = item.getJSONObject("stats_delta")
                 val skillsArr = item.optJSONArray("skills") ?: JSONArray()
                 val newArr = item.optJSONArray("new_skills") ?: JSONArray()
 
                 results.add(RpgAnalysisResult(
-                    activity = item.optString("activity", ""),
+                    activity = item.getString("activity"),
                     category = item.optString("category", "other"),
                     stats = RpgStatsDelta(
-                        hp = statsObj.optInt("hp", 0),
-                        mp = statsObj.optInt("mp", 0),
-                        mood = statsObj.optInt("mood", 0),
-                        mastery = statsObj.optInt("mastery", 0)
+                        hp = statsObj.getInt("hp"),
+                        mp = statsObj.getInt("mp"),
+                        mood = statsObj.getInt("mood"),
+                        mastery = statsObj.getInt("mastery")
                     ),
                     skills = (0 until skillsArr.length()).map { j ->
                         val s = skillsArr.getJSONObject(j)
@@ -103,7 +103,7 @@ object RpgAnalyzer {
                 ))
             }
         } catch (e: Exception) {
-            CrashLogger.e(TAG, "解析 RPG 响应失败: ${jsonText.take(300)}", e)
+            throw IllegalArgumentException("RPG 分析返回的数据格式有误")
         }
         CrashLogger.i(TAG, "RPG 解析结果: ${results.size} 个活动")
         return results

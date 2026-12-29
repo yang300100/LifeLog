@@ -46,10 +46,11 @@ class TimelineViewModel @Inject constructor(
         "%d月%d日".format(cal.get(java.util.Calendar.MONTH) + 1, cal.get(java.util.Calendar.DAY_OF_MONTH))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
-    fun goToPrevDay() { _selectedDate.update { it - 86400000L } }
+    private fun offsetDay(time: Long, offset: Int): Long = java.util.Calendar.getInstance().apply { timeInMillis = time; add(java.util.Calendar.DAY_OF_MONTH, offset) }.timeInMillis
+    fun goToPrevDay() { _selectedDate.update { offsetDay(it, -1) } }
     fun goToNextDay() {
         val today = TimeUtils.getDayStart()
-        _selectedDate.update { minOf(it + 86400000L, today) }
+        _selectedDate.update { minOf(offsetDay(it, 1), today) }
     }
     fun goToToday() { _selectedDate.update { TimeUtils.getDayStart() } }
 
@@ -61,12 +62,12 @@ class TimelineViewModel @Inject constructor(
     ) { clips, _, dayStart ->
         dayStart to clips
     }.flatMapLatest { (dayStart, clips) ->
-        val dayEnd = dayStart + 86400000L - 1
+        val dayEnd = offsetDay(dayStart, 1) - 1
         // 动态查询对应日期的标签（而非硬编码今天）
         repository.getLabelsByDateFlow(dayStart, dayEnd).map { labels ->
             clips.filter { it.capturedAt in dayStart..dayEnd }.sortedBy { it.capturedAt }.map { clip ->
                 TimelineItem(
-                    time = TimeUtils.formatTime(clip.capturedAt),
+                    time = (if (clip.captureTimeEstimated) "≈" else "") + TimeUtils.formatTime(clip.capturedAt),
                     clip = clip,
                     labels = labels.filter { it.clipId == clip.id }
                 )
@@ -139,13 +140,13 @@ class TimelineViewModel @Inject constructor(
                 val videoDir = repository.getVideoDir()
 
                 val nextId = withContext(Dispatchers.IO) {
-                    repository.getMaxId() + 1
+                    repository.allocatePhoneClipId()
                 }
                 // 保存 MP4（AI 分析直接传视频）
                 val savedMp4Name = "clip_%04d.mp4".format(nextId)
                 val savedMp4File = File(videoDir, savedMp4Name)
                 withContext(Dispatchers.IO) {
-                    mp4File.copyTo(savedMp4File, overwrite = true)
+                    mp4File.copyTo(savedMp4File, overwrite = false)
                 }
                 CrashLogger.i("TimelineVM", "MP4 已保存: ${savedMp4File.length()} bytes")
 
@@ -156,12 +157,18 @@ class TimelineViewModel @Inject constructor(
                     keyframeExtractor.convertMp4ToMjpeg(savedMp4File, mjpgFile)
                 }
 
+                val duration = withContext(Dispatchers.IO) {
+                    val mmr = android.media.MediaMetadataRetriever()
+                    try { mmr.setDataSource(savedMp4File.absolutePath)
+                        mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+                    } catch (_: Exception) { 0 } finally { mmr.release() }
+                }
                 val entity = VideoClipEntity(
                     id = nextId,
                     fileName = savedMp4Name,
                     capturedAt = System.currentTimeMillis(),
                     fileSize = savedMp4File.length(),
-                    durationMs = 5000,
+                    durationMs = duration,
                     localPath = savedMp4File.absolutePath,
                     syncedAt = System.currentTimeMillis()
                 )
@@ -171,7 +178,7 @@ class TimelineViewModel @Inject constructor(
                 mp4File.delete()
             } catch (e: Exception) {
                 CrashLogger.e("TimelineVM", "手机视频处理失败", e)
-                try { mp4File.delete() } catch (_: Exception) {}
+                // Keep source on failure for recovery.
             }
         }
     }

@@ -4,4 +4,5 @@
     <cache-path name="captured_videos" path="/" />
     <!-- 视频文件存储在 files/videos 目录 -->
     <files-path name="saved_videos" path="videos/" />
+    <files-path name="seedance_results" path="seedance-videos/" />
 </paths>

@@ -200,7 +200,7 @@ class KimiSelector @Inject constructor(
         return client.newCall(request).execute().use { response ->
             val responseBody = response.body?.string() ?: ""
             if (!response.isSuccessful) {
-                throw Exception("Kimi API ${response.code}: ${responseBody.take(200)}")
+                throw Exception("Kimi API ${response.code}")
             }
             responseBody
         }
