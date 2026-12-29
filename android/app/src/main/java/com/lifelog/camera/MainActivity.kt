@@ -35,11 +35,12 @@ import dagger.hilt.android.AndroidEntryPoint
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
-    private val blePermissions = mutableListOf(
-        Manifest.permission.BLUETOOTH_SCAN,
-        Manifest.permission.BLUETOOTH_CONNECT,
-        Manifest.permission.ACCESS_FINE_LOCATION
-    ).apply {
+    private val blePermissions = mutableListOf<String>().apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_SCAN)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -47,7 +48,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ -> /* 权限结果由 Composable 中检查 */ }
+    ) { _ -> if (hasBlePermissions()) startBleSyncService() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,8 +60,8 @@ class MainActivity : ComponentActivity() {
             permissionLauncher.launch(missing.toTypedArray())
         }
 
-        // 启动后台 BLE 同步服务（Activity 层，不依赖 Compose 生命周期）
-        startBleSyncService()
+        // Do not start a connectedDevice service before its runtime permissions are granted.
+        if (hasBlePermissions()) startBleSyncService()
 
         setContent {
             LifeLogTheme {
@@ -68,6 +69,10 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun hasBlePermissions(): Boolean = blePermissions
+        .filter { it != Manifest.permission.POST_NOTIFICATIONS }
+        .all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
 
     private fun startBleSyncService() {
         val intent = Intent(this, BleSyncService::class.java).apply {

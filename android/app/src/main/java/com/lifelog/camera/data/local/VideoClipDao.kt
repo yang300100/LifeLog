@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.lifelog.camera.data.local.entity.VideoClipEntity
+import com.lifelog.camera.data.local.entity.RpgAppliedClipEntity
 import kotlinx.coroutines.flow.Flow
 
 /** 按日期分组的存储统计 */
@@ -20,6 +21,27 @@ interface VideoClipDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(clip: VideoClipEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(clip: VideoClipEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun markRpgApplied(clip: RpgAppliedClipEntity): Long
+
+    @Query("SELECT EXISTS(SELECT 1 FROM rpg_applied_clips WHERE clipId = :clipId)")
+    suspend fun hasRpgAnalysis(clipId: Long): Boolean
+
+    @Query("SELECT * FROM video_clips WHERE sourceDeleted = 0 AND NOT EXISTS (SELECT 1 FROM rpg_applied_clips WHERE clipId = video_clips.id) ORDER BY capturedAt ASC, id ASC LIMIT :limit")
+    suspend fun getRpgUnanalyzedClips(limit: Int): List<VideoClipEntity>
+
+    @Query("UPDATE video_clips SET sourceDeleted = 1 WHERE id = :id")
+    suspend fun markSourceDeleted(id: Long)
+
+    @Query("SELECT MIN(id) FROM video_clips WHERE id < 0")
+    suspend fun getMinPhoneId(): Long?
+
+    @Query("SELECT * FROM video_clips ORDER BY capturedAt DESC")
+    suspend fun getAll(): List<VideoClipEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(clips: List<VideoClipEntity>)
 
@@ -32,7 +54,7 @@ interface VideoClipDao {
     @Query("SELECT MAX(id) FROM video_clips")
     suspend fun getMaxId(): Long?
 
-    @Query("SELECT * FROM video_clips WHERE analyzed = 0 ORDER BY capturedAt ASC LIMIT :limit")
+    @Query("SELECT * FROM video_clips WHERE analyzed = 0 AND sourceDeleted = 0 ORDER BY capturedAt ASC LIMIT :limit")
     suspend fun getUnanalyzed(limit: Int = 10): List<VideoClipEntity>
 
     @Query("UPDATE video_clips SET analyzed = 1 WHERE id IN (:ids)")

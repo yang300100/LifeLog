@@ -32,7 +32,7 @@ object AppModule {
         return androidx.room.Room.databaseBuilder(
             context, AppDatabase::class.java, "lifelog.db"
         )
-            .fallbackToDestructiveMigration()
+            .addMigrations(AppDatabase.MIGRATION_3_4)
             .build()
     }
 

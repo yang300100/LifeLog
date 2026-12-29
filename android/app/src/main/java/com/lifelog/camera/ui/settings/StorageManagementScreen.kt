@@ -259,13 +259,14 @@ private fun DayStorageRow(
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                formatBytes(clip.fileSize),
+                                if (clip.fileSize > 0) formatBytes(clip.fileSize) else "无文件",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(Modifier.width(8.dp))
                             IconButton(
                                 onClick = { onDeleteSingle(clip) },
+                                enabled = clip.fileSize > 0,
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(

@@ -13,15 +13,15 @@ interface CharacterStatsDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(stats: CharacterStatsEntity)
 
-    @Query("SELECT * FROM character_stats WHERE timestamp BETWEEN :startOfDay AND :endOfDay ORDER BY timestamp ASC")
+    @Query("SELECT * FROM character_stats WHERE timestamp BETWEEN :startOfDay AND :endOfDay ORDER BY timestamp ASC, id ASC")
     suspend fun getByDateRange(startOfDay: Long, endOfDay: Long): List<CharacterStatsEntity>
 
-    @Query("SELECT * FROM character_stats WHERE timestamp BETWEEN :startOfDay AND :endOfDay ORDER BY timestamp ASC")
+    @Query("SELECT * FROM character_stats WHERE timestamp BETWEEN :startOfDay AND :endOfDay ORDER BY timestamp ASC, id ASC")
     fun getTodayStatsFlow(startOfDay: Long, endOfDay: Long): Flow<List<CharacterStatsEntity>>
 
-    @Query("SELECT * FROM character_stats ORDER BY timestamp DESC LIMIT 1")
+    @Query("SELECT * FROM character_stats ORDER BY id DESC LIMIT 1")
     suspend fun getLatest(): CharacterStatsEntity?
 
-    @Query("SELECT * FROM character_stats ORDER BY timestamp DESC LIMIT 1")
+    @Query("SELECT * FROM character_stats ORDER BY id DESC LIMIT 1")
     fun getLatestFlow(): Flow<CharacterStatsEntity?>
 }

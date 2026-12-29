@@ -35,7 +35,9 @@ class MjpegTranscoder @Inject constructor(
      * @param durationMs 原始录制时长（用于生成帧时间戳）
      * @return true = 转码成功
      */
-    fun transcode(mjpgFile: File, outFile: File, durationMs: Int = 5000): Boolean {
+    fun transcode(mjpgFile: File, outFile: File, durationMs: Int = 5000, targetFps: Int? = null, maxDimension: Int? = null): Boolean {
+        require(durationMs > 0)
+        require(targetFps == null || targetFps in 24..60)
         val frameInfo = keyframeExtractor.parseFrameOffsets(mjpgFile)
         val total = frameInfo.offsets.size
         if (total == 0) {
@@ -53,12 +55,20 @@ class MjpegTranscoder @Inject constructor(
             Log.w(TAG, "首帧解码失败: ${mjpgFile.name}")
             return false
         }
+        if (maxDimension != null) {
+            require(maxDimension in 640..1920)
+            val scale = maxDimension.toDouble() / maxOf(width, height)
+            width = (width * scale).toInt()
+            height = (height * scale).toInt()
+        }
         // H.264 要求偶数尺寸，奇数则编码前缩放掉 1 像素
         if (width % 2 != 0) width--
         if (height % 2 != 0) height--
 
-        val frameDurationUs = (durationMs.toLong() * 1000) / total
-        val fps = maxOf(1, total * 1000 / maxOf(1, durationMs))
+        val encodedCount = if (targetFps == null) total else
+            ((durationMs.toLong() * targetFps + 999) / 1000).toInt().coerceAtLeast(1)
+        val frameDurationUs = (durationMs.toLong() * 1000) / encodedCount
+        val fps = targetFps ?: maxOf(1, total * 1000 / maxOf(1, durationMs))
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(
@@ -117,7 +127,8 @@ class MjpegTranscoder @Inject constructor(
             var uBuf = ByteArray(0)
             var vBuf = ByteArray(0)
 
-            for (i in 0 until total) {
+            var previousSourceIndex = -1
+            for (i in 0 until encodedCount) {
                 // 取输入缓冲（编码器忙时先把输出排掉再试）
                 var inIdx = encoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
                 while (inIdx < 0) {
@@ -126,7 +137,9 @@ class MjpegTranscoder @Inject constructor(
                 }
 
                 // 解码 JPEG → ARGB（分辨率不一致时缩放到编码器尺寸）
-                val jpeg = keyframeExtractor.readFrame(mjpgFile, frameInfo.offsets[i], frameInfo.sizes[i])
+                val sourceIndex = (i.toLong() * total / encodedCount).toInt().coerceAtMost(total - 1)
+                if (sourceIndex != previousSourceIndex) {
+                val jpeg = keyframeExtractor.readFrame(mjpgFile, frameInfo.offsets[sourceIndex], frameInfo.sizes[sourceIndex])
                 var bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                     ?: throw IllegalStateException("帧 $i JPEG 解码失败")
                 if (bmp.width != width || bmp.height != height) {
@@ -145,6 +158,8 @@ class MjpegTranscoder @Inject constructor(
                 bmp.getPixels(pixels, 0, width, 0, 0, width, height)
                 bmp.recycle()
                 argbToI420(pixels, width, height, yBuf, uBuf, vBuf)
+                previousSourceIndex = sourceIndex
+                }
 
                 // 填入编码器输入（getInputImage 模式：填完 close 再 queue）
                 val image = encoder.getInputImage(inIdx)
@@ -165,7 +180,7 @@ class MjpegTranscoder @Inject constructor(
                 inIdx = encoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
             }
             encoder.queueInputBuffer(
-                inIdx, 0, 0, total * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                inIdx, 0, 0, encodedCount * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM
             )
             drainEncoder(true)
             success = true

@@ -1,9 +1,20 @@
 pluginManagement {
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/central") }
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
-        google()
+        val mirror = providers.gradleProperty("useChinaMirrors").orNull == "true"
+        if (mirror) {
+            maven { url = uri("https://maven.aliyun.com/repository/google"); content {
+                includeGroupByRegex("com\\.android(\\..*)?")
+                includeGroupByRegex("androidx(\\..*)?")
+                includeGroupByRegex("com\\.google\\.(android|testing|firebase|mlkit)(\\..*)?")
+            } }
+            maven { url = uri("https://maven.aliyun.com/repository/central") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        }
+        google { content {
+            includeGroupByRegex("com\\.android(\\..*)?")
+            includeGroupByRegex("androidx(\\..*)?")
+            includeGroupByRegex("com\\.google\\.(android|testing|firebase|mlkit)(\\..*)?")
+        } }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -11,9 +22,20 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/central") }
-        google()
+        val mirror = providers.gradleProperty("useChinaMirrors").orNull == "true"
+        if (mirror) {
+            maven { url = uri("https://maven.aliyun.com/repository/google"); content {
+                includeGroupByRegex("com\\.android(\\..*)?")
+                includeGroupByRegex("androidx(\\..*)?")
+                includeGroupByRegex("com\\.google\\.(android|testing|firebase|mlkit)(\\..*)?")
+            } }
+            maven { url = uri("https://maven.aliyun.com/repository/central") }
+        }
+        google { content {
+            includeGroupByRegex("com\\.android(\\..*)?")
+            includeGroupByRegex("androidx(\\..*)?")
+            includeGroupByRegex("com\\.google\\.(android|testing|firebase|mlkit)(\\..*)?")
+        } }
         mavenCentral()
     }
 }

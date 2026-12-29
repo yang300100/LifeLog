@@ -2,6 +2,7 @@ package com.lifelog.camera.ai
 
 import android.util.Log
 import com.lifelog.camera.util.CrashLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -148,7 +149,8 @@ class AIClient @Inject constructor(
 
             Result.success(results)
         } catch (e: Exception) {
-            Log.e(TAG, "分析失败", e)
+            if (e is CancellationException) throw e
+            Log.e(TAG, "分析失败: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -203,7 +205,8 @@ class AIClient @Inject constructor(
 
             Result.success(report)
         } catch (e: Exception) {
-            Log.e(TAG, "日报生成失败", e)
+            if (e is CancellationException) throw e
+            Log.e(TAG, "日报生成失败: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -242,29 +245,18 @@ class AIClient @Inject constructor(
         return response.use { resp ->
             val responseBody = resp.body?.string() ?: ""
             if (!response.isSuccessful) {
-                throw Exception("API error ${response.code}: ${responseBody.take(200)}")
+                throw Exception("API error ${response.code}")
             }
 
-            CrashLogger.i(TAG, "API 原始响应 (前500字符): ${responseBody.take(500)}")
 
             val json = JSONObject(responseBody)
             val choices = json.getJSONArray("choices")
             if (choices.length() == 0) throw Exception("No choices in response")
 
             val message = choices.getJSONObject(0).getJSONObject("message")
-            var content = message.optString("content", "")
-            // Kimi k2.6 等推理模型: reasoning_content 吃光 token 导致 content 为空
-            // 此时用 reasoning_content 作为兜底
-            if (content.isBlank()) {
-                val reasoning = message.optString("reasoning_content", "")
-                if (reasoning.isNotBlank()) {
-                    CrashLogger.w(TAG, "content 为空，使用 reasoning_content 兜底 (${reasoning.length} 字符)")
-                    content = reasoning
-                }
-            }
+            val content = message.optString("content", "")
             val finishReason = choices.getJSONObject(0).optString("finish_reason", "unknown")
             CrashLogger.i(TAG, "finish_reason=$finishReason, content长度=${content.length}")
-            CrashLogger.i(TAG, "API 响应内容: ${content.take(500)}")
 
             if (content.isBlank()) {
                 throw Exception("API 返回空内容 (finish_reason=$finishReason)，模型可能不支持视觉输入。尝试用 moonshot-v1-8k-vision 或检查 API Key 余额")
@@ -308,12 +300,12 @@ class AIClient @Inject constructor(
                     time = item.optString("time", "??:??"),
                     category = item.optString("category", "uncertain"),
                     behavior = item.optString("behavior", "unknown"),
-                    description = item.optString("description", ""),
-                    confidence = item.optDouble("confidence", 0.5).toFloat()
+                    description = item.getString("description"),
+                    confidence = item.getDouble("confidence").toFloat()
                 ))
             }
         } catch (e: Exception) {
-            CrashLogger.e(TAG, "解析活动响应失败: ${jsonText.take(300)}", e)
+            throw IllegalArgumentException("活动分析返回的数据格式有误")
         }
         CrashLogger.i(TAG, "解析结果: ${results.size} 个活动")
         return results
@@ -400,13 +392,13 @@ class AIClient @Inject constructor(
 
             CrashLogger.i(TAG, "RPG 调用 API: model=${config.model}, bodySize=${body.toString().length}")
             val response = callApi(config, body)
-            CrashLogger.i(TAG, "RPG API 返回: ${response.take(200)}")
             val results = RpgAnalyzer.parseResponse(response)
             CrashLogger.i(TAG, "RPG 解析完成: ${results.size} 个结果")
 
             Result.success(results)
         } catch (e: Exception) {
-            CrashLogger.e(TAG, "RPG分析失败: ${e.message}", e)
+            if (e is CancellationException) throw e
+            CrashLogger.w(TAG, "RPG分析失败: ${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }

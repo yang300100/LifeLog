@@ -13,8 +13,9 @@ android {
         applicationId = "com.lifelog.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndkVersion = "30.0.14904198"
 
@@ -34,6 +35,12 @@ android {
             path = file("src/main/jni/CMakeLists.txt")
             version = "3.22.1"
         }
+    }
+
+    // AGP 8.2 does not 16 KB-align uncompressed JNI entries. Both ELF files
+    // are 16 KB-aligned; let Android extract compressed libraries on install.
+    packaging {
+        jniLibs.useLegacyPackaging = true
     }
 
     buildTypes {
@@ -64,7 +71,17 @@ android {
     }
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test:core:1.5.0")
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
     implementation(composeBom)

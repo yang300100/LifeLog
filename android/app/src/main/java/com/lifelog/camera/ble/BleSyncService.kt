@@ -15,7 +15,6 @@ import com.lifelog.camera.R
 import com.lifelog.camera.ai.AnalysisManager
 import com.lifelog.camera.ai.ApiPreferences
 import com.lifelog.camera.data.repository.VideoRepository
-import com.lifelog.camera.data.local.entity.VideoClipEntity
 import com.lifelog.camera.media.MjpegTranscoder
 import com.lifelog.camera.util.CrashLogger
 import dagger.hilt.android.AndroidEntryPoint
@@ -125,31 +124,18 @@ class BleSyncService : Service() {
                 }
 
                 result.onSuccess { count ->
-                    notifySyncDone(count)
+                    if (bleTransfer.state.value is BleFileTransfer.SyncState.Done) notifySyncDone(count)
                     if (count > 0) {
                         CrashLogger.i(TAG, "同步 $count 个文件")
-                        try {
-                            val entities = buildEntitiesFromFiles(videoDir)
-                            if (entities.isNotEmpty()) {
-                                repository.saveClips(entities)
-                            }
-                        } catch (e: Exception) {
-                            CrashLogger.e(TAG, "注册文件失败", e)
-                        }
-                        try {
-                            repository.fixTimestamps(bleTransfer.lastCapturedAt)
-                        } catch (e: Exception) {
-                            CrashLogger.e(TAG, "时间戳回填失败", e)
-                        }
                         try {
                             transcodeMissingMp4(videoDir)
                         } catch (e: Exception) {
                             CrashLogger.e(TAG, "批量转码异常", e)
                         }
                         val isRealtime = apiPreferences.getMode() == "realtime"
-                        if (isRealtime && apiPreferences.get().isValid) {
+                        if (isRealtime && apiPreferences.isAutoCloudAnalysisEnabled() && apiPreferences.get().isValid) {
                             CrashLogger.i(TAG, "自动触发 RPG 分析...")
-                            analysisManager.reanalyzeAllRpg { state ->
+                            analysisManager.runRpgAnalysis { state ->
                                 val label = when (state) {
                                     is AnalysisManager.AnalysisState.Done -> "RPG分析: ${state.activities} 活动"
                                     is AnalysisManager.AnalysisState.Error -> "RPG分析: ${state.msg}"
@@ -177,14 +163,17 @@ class BleSyncService : Service() {
     }
 
     /** 为 videoDir 中缺少同名 .mp4 的 .mjpg 逐个转码（播放用；mjpg 保留给 AI 分析） */
-    private fun transcodeMissingMp4(videoDir: File) {
+    private suspend fun transcodeMissingMp4(videoDir: File) {
         val mjpgFiles = videoDir.listFiles()?.filter { it.extension == "mjpg" } ?: return
         for (mjpg in mjpgFiles) {
+            val id = mjpg.nameWithoutExtension.removePrefix("clip_").toLongOrNull() ?: continue
+            val clip = repository.getClipById(id) ?: continue
+            if (clip.sourceDeleted || clip.localPath != mjpg.absolutePath || !SyncHandoff.validMjpeg(mjpg, clip.fileSize)) continue
             val mp4 = File(videoDir, mjpg.nameWithoutExtension + ".mp4")
             // mjpg 比 mp4 新 = 重传补齐过，旧 mp4（可能是残片转的）要重转
             if (mp4.exists() && mp4.length() > 0 && mp4.lastModified() >= mjpg.lastModified()) continue
             try {
-                val ok = mjpegTranscoder.transcode(mjpg, mp4, durationMs = 5000)
+                val ok = mjpegTranscoder.transcode(mjpg, mp4, durationMs = clip.durationMs)
                 CrashLogger.i(TAG, "转码 ${mjpg.name} → ${if (ok) "OK" else "失败(源文件可能损坏)"}")
             } catch (e: Exception) {
                 CrashLogger.e(TAG, "转码异常: ${mjpg.name}", e)
@@ -214,38 +203,6 @@ class BleSyncService : Service() {
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
-    }
-
-    /** 从 videoDir 中的 .mjpg 文件构建 VideoClipEntity 列表（仅新增） */
-    private suspend fun buildEntitiesFromFiles(videoDir: File): List<VideoClipEntity> {
-        val files = videoDir.listFiles()
-            ?.filter { it.extension == "mjpg" }
-            ?: emptyList()
-        if (files.isEmpty()) return emptyList()
-
-        val maxId = repository.getMaxId()
-        return files
-            .filter { f ->
-                val id = f.nameWithoutExtension
-                    .removePrefix("clip_")
-                    .toLongOrNull() ?: 0
-                id > maxId
-            }
-            .map { f ->
-                val id = f.nameWithoutExtension
-                    .removePrefix("clip_")
-                    .toLongOrNull() ?: 0L
-                VideoClipEntity(
-                    id = id,
-                    fileName = f.name,
-                    // 真实录制时间：固件给的相对年龄换算，取不到则从已知文件估算
-                    capturedAt = bleTransfer.estimatedCapturedAt(id),
-                    fileSize = f.length(),
-                    durationMs = 5000,
-                    localPath = f.absolutePath,
-                    syncedAt = System.currentTimeMillis()
-                )
-            }
     }
 
     private fun createNotificationChannel() {

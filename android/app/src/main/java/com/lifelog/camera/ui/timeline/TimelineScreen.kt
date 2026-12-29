@@ -92,6 +92,10 @@ fun TimelineScreen(
 
     // Companion
     val companionVM: CompanionViewModel = hiltViewModel()
+    val seedanceVM: SeedanceViewModel = hiltViewModel()
+    var seedancePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var seedanceDuration by rememberSaveable { mutableIntStateOf(5000) }
+    var showSeedance by rememberSaveable { mutableStateOf(false) }
     val companionFrames by companionVM.extractedFrames.collectAsState()
     val companionSelectedFrame by companionVM.selectedFrameIndex.collectAsState()
     val companionIsExtracting by companionVM.isExtracting.collectAsState()
@@ -328,10 +332,15 @@ fun TimelineScreen(
                     onCompanion = {
                         companionVM.startFrameExtraction(currentItem.clip.localPath, clipId)
                         showFrameSheet = true
-                    }
+                    },
+                    onSeedance = { seedancePath = currentItem.clip.localPath; seedanceDuration = currentItem.clip.durationMs; showSeedance = true; zoomedClipId = null }
                 )
                 }  // key
             }
+        }
+
+        if (showSeedance) {
+            SeedanceDialog(seedanceVM, seedancePath, seedanceDuration) { showSeedance = false; seedancePath = null }
         }
 
         // ── 同伴: 帧选择 Sheet ──
@@ -453,6 +462,11 @@ fun TimelineScreen(
                 }
             )
         }
+
+        FloatingActionButton(
+            onClick = { seedanceVM.refresh(); seedancePath = null; showSeedance = true },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 224.dp)
+        ) { Icon(Icons.Default.PlayArrow, "融合视频结果") }
 
         // ── 画廊入口按钮 (右下, 拍摄FAB正上方, 垂直叠放) ──
         FloatingActionButton(
@@ -682,7 +696,8 @@ fun ZoomedCardOverlay(
     onPlay: () -> Unit,
     onDelete: () -> Unit,
     onAnalyze: () -> Unit,
-    onCompanion: () -> Unit = {}
+    onCompanion: () -> Unit = {},
+    onSeedance: () -> Unit = {}
 ) {
     val hasLabels = item.labels.isNotEmpty()
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -936,7 +951,7 @@ fun ZoomedCardOverlay(
                     ) {
                         Icon(Icons.Default.Person, null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("同伴")
+                        Text("同伴图片")
                     }
                     OutlinedButton(
                         onClick = { showDeleteConfirm = true },
@@ -950,6 +965,9 @@ fun ZoomedCardOverlay(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("删除")
                     }
+                }
+                OutlinedButton(onClick = onSeedance, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text("融合视频 · Seedance")
                 }
             }
                 }  // Card

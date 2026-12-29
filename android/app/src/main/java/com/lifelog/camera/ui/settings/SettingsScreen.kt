@@ -32,6 +32,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.lifelog.camera.ui.components.PeachSwitch
 import com.lifelog.camera.ui.components.PeachTextField
 import com.lifelog.camera.ui.theme.PeachSuccess
+import com.lifelog.camera.ui.timeline.SeedanceDialog
+import com.lifelog.camera.ui.timeline.SeedanceViewModel
 
 @Composable
 fun SettingsScreen(
@@ -43,6 +45,11 @@ fun SettingsScreen(
     val apiModel by viewModel.apiModel.collectAsState()
     val apiTemperature by viewModel.apiTemperature.collectAsState()
     val isSaved by viewModel.isSaved.collectAsState()
+    val autoCloudAnalysisEnabled by viewModel.autoCloudAnalysisEnabled.collectAsState()
+    val apiConfigError by viewModel.apiConfigError.collectAsState()
+    val seedanceVM: SeedanceViewModel = hiltViewModel()
+    var showSeedanceConfig by remember { mutableStateOf(false) }
+    if (showSeedanceConfig) SeedanceDialog(seedanceVM, null) { showSeedanceConfig = false }
 
     var showKey by remember { mutableStateOf(false) }
     var showSavedAnimation by remember { mutableStateOf(false) }
@@ -169,6 +176,17 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("自动 AI 分析（上传视频）", style = MaterialTheme.typography.labelLarge)
+                    Text("开启后，实时模式同步的视频会自动发送至配置的云端模型，可能产生费用。默认关闭。", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = autoCloudAnalysisEnabled, onCheckedChange = viewModel::setAutoCloudAnalysisEnabled)
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = { showSeedanceConfig = true }, modifier = Modifier.fillMaxWidth()) { Text("Seedance 融合视频配置及任务") }
+            apiConfigError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Spacer(Modifier.height(8.dp))
             // 统一保存按钮
             Button(
                 onClick = {

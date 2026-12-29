@@ -1,7 +1,10 @@
 package com.lifelog.camera.ai
 
-import android.util.Log
 import com.lifelog.camera.data.local.entity.ActivityLabelEntity
+import com.lifelog.camera.data.local.entity.CharacterStatsEntity
+import com.lifelog.camera.data.local.entity.DiscoveredSkillEntity
+import com.lifelog.camera.data.local.entity.SkillProficiencyEntity
+import com.lifelog.camera.data.local.entity.VideoClipEntity
 import com.lifelog.camera.data.repository.VideoRepository
 import com.lifelog.camera.util.CrashLogger
 import com.lifelog.camera.util.TimeUtils
@@ -10,8 +13,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,6 +26,7 @@ class AnalysisManager @Inject constructor(
     companion object {
         private const val TAG = "AnalysisMgr"
         private const val BATCH_SIZE = 10
+        private const val SKILL_COOLDOWN = 30 * 60 * 1000L
     }
 
     sealed class AnalysisState {
@@ -35,657 +37,238 @@ class AnalysisManager @Inject constructor(
         data class Error(val msg: String) : AnalysisState()
     }
 
-    // 注：AnalysisManager 为 Singleton，scope 生命周期 = app 进程
-    // 分析在后台持续运行，即使 UI 销毁也不中断
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var job: Job? = null
-
-    /** UI 可观察的运行状态（ViewModel 重建后仍可获取） */
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
     private val _lastResult = MutableStateFlow<AnalysisState?>(null)
     val lastResult: StateFlow<AnalysisState?> = _lastResult.asStateFlow()
 
-    // ── 检查是否需要分析 ──
+    suspend fun getUnanalyzedCount(): Int =
+        repository.getUnanalyzedClips(Int.MAX_VALUE).size
 
-    suspend fun getUnanalyzedCount(): Int {
-        return repository.getUnanalyzedClips(BATCH_SIZE).size
-    }
-
-    // ── 运行分析流水线 ──
-
-    fun runAnalysis(
-        onState: (AnalysisState) -> Unit = {}
+    /** One in-flight job across UI and foreground service. */
+    @Synchronized
+    private fun launchAnalysis(
+        onState: (AnalysisState) -> Unit,
+        block: suspend (AIClient.ApiConfig, (AnalysisState) -> Unit) -> Unit
     ) {
         if (job?.isActive == true) {
-            CrashLogger.w(TAG, "分析已在运行中，忽略重复请求")
-            return
-        }
-
-        CrashLogger.i(TAG, "========== 开始分析流水线 ==========")
-        _isRunning.value = true
-        _lastResult.value = null
-        val safeCallback = safeStateCallback(onState)
-        job = scope.launch {
-            try {
-                // Step 0: 检查 API 配置
-                val config = apiPreferences.get()
-                CrashLogger.i(TAG, "API 配置: baseUrl=${config.baseUrl}, model=${config.model}, hasKey=${config.apiKey.isNotBlank()}")
-                if (!config.isValid) {
-                    CrashLogger.w(TAG, "API Key 未配置，终止分析")
-                    safeCallback(AnalysisState.Error("请先配置 API Key"))
-                    return@launch
-                }
-
-                // Step 1: 获取未分析视频
-                val clips = repository.getUnanalyzedClips(BATCH_SIZE)
-                CrashLogger.i(TAG, "未分析视频数: ${clips.size}")
-                if (clips.isEmpty()) {
-                    CrashLogger.i(TAG, "没有未分析的视频，跳过")
-                    safeCallback(AnalysisState.Done(0))
-                    return@launch
-                }
-
-                // Step 2-4: 共享的分析流水线
-                runAnalysisPipeline(clips, config, safeCallback)
-
-            } catch (e: Exception) {
-                CrashLogger.e(TAG, "分析流水线异常: ${e.message}", e)
-                safeCallback(AnalysisState.Error(e.message ?: "未知错误"))
-            }
-        }
-    }
-
-    // ── 分析单个视频 ──
-
-    fun analyzeSingleClip(clipId: Long, onState: (AnalysisState) -> Unit = {}) {
-        if (job?.isActive == true) {
-            CrashLogger.w(TAG, "分析已在运行中，忽略单条分析请求")
             onState(AnalysisState.Error("分析正在进行中，请稍后重试"))
             return
         }
-
-        CrashLogger.i(TAG, "========== 开始单条分析: clipId=$clipId ==========")
         _isRunning.value = true
         _lastResult.value = null
-        val safeCallback = safeStateCallback(onState)
-        job = scope.launch {
+        val notify = safeStateCallback(onState)
+        job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val config = apiPreferences.get()
-                CrashLogger.i(TAG, "API 配置: baseUrl=${config.baseUrl}, hasKey=${config.apiKey.isNotBlank()}")
                 if (!config.isValid) {
-                    CrashLogger.w(TAG, "API Key 未配置，终止分析")
-                    safeCallback(AnalysisState.Error("请先配置 API Key"))
+                    notify(AnalysisState.Error("请先配置 API"))
                     return@launch
                 }
-
-                val clip = repository.getClipById(clipId)
-                if (clip == null) {
-                    safeCallback(AnalysisState.Error("视频不存在"))
-                    return@launch
-                }
-
-                // 如果已分析，先重置
-                if (clip.analyzed) {
-                    repository.resetAnalyzed(listOf(clipId))
-                }
-
-                runAnalysisPipeline(listOf(clip), config, safeCallback)
+                block(config, notify)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                CrashLogger.e(TAG, "单条分析异常: ${e.message}", e)
-                safeCallback(AnalysisState.Error(e.message ?: "未知错误"))
+                CrashLogger.w(TAG, "分析失败: ${e.javaClass.simpleName}")
+                notify(AnalysisState.Error("分析失败，请稍后重试"))
+            } finally {
+                _isRunning.value = false
             }
+        }
+        job?.start()
+    }
+
+    fun runAnalysis(onState: (AnalysisState) -> Unit = {}) =
+        launchAnalysis(onState) { config, notify ->
+            val clips = repository.getUnanalyzedClips(Int.MAX_VALUE)
+            runPipeline(clips, config, notify, rpg = false, limit = BATCH_SIZE)
+        }
+
+    fun analyzeSingleClip(clipId: Long, onState: (AnalysisState) -> Unit = {}) =
+        launchAnalysis(onState) { config, notify ->
+            val clip = repository.getClipById(clipId)
+            if (clip == null) notify(AnalysisState.Error("视频不存在"))
+            else runPipeline(listOf(clip), config, notify, rpg = false)
+        }
+
+    /** Analyze pending RPG clips independently of diary mode. */
+    fun runRpgAnalysis(onState: (AnalysisState) -> Unit = {}) =
+        launchAnalysis(onState) { config, notify ->
+            runPipeline(repository.getRpgUnanalyzedClips(Int.MAX_VALUE), config, notify, rpg = true, limit = BATCH_SIZE)
+        }
+
+    /** Reanalysis is incremental: already applied RPG events must never grant XP again. */
+    fun reanalyzeAllRpg(onState: (AnalysisState) -> Unit = {}) =
+        launchAnalysis(onState) { config, notify ->
+            val clips = repository.getRpgUnanalyzedClips(Int.MAX_VALUE)
+            runPipeline(clips, config, notify, rpg = true, limit = BATCH_SIZE)
+        }
+
+    fun reanalyzeAll(onState: (AnalysisState) -> Unit = {}) =
+        launchAnalysis(onState) { config, notify ->
+            val (start, end) = TimeUtils.getTodayRange()
+            // Keep existing labels and flags intact until each replacement succeeds.
+            runPipeline(repository.getTodayClips(start, end).filterNot { it.sourceDeleted }, config, notify, rpg = false)
+        }
+
+    private fun makeInput(clip: VideoClipEntity): AIClient.VideoInput? {
+        val file = File(clip.localPath)
+        if (!file.isFile || file.length() <= 0L) return null
+        return if (file.extension.equals("mp4", ignoreCase = true)) {
+            AIClient.VideoInput.VideoFile(file.absolutePath)
+        } else {
+            val frames = keyframeExtractor.readAllFrames(file)
+            if (frames.isEmpty() || frames.any { it.isEmpty() }) null
+            else AIClient.VideoInput.Frames(frames)
         }
     }
 
-    /** RPG 模式分析流水线（分析后保存状态+技能到 DB） */
-    fun runRpgAnalysis(
-        onState: (AnalysisState) -> Unit = {}
-    ) {
-        if (job?.isActive == true) {
-            CrashLogger.w(TAG, "分析已在运行中，忽略 RPG 分析请求")
-            return
-        }
-
-        CrashLogger.i(TAG, "========== 开始 RPG 分析流水线 ==========")
-        _isRunning.value = true
-        _lastResult.value = null
-        val safeCallback = safeStateCallback(onState)
-        job = scope.launch {
-            try {
-                val config = apiPreferences.get()
-                CrashLogger.i(TAG, "API 配置: baseUrl=${config.baseUrl}, hasKey=${config.apiKey.isNotBlank()}")
-                if (!config.isValid) {
-                    CrashLogger.w(TAG, "API Key 未配置，终止分析")
-                    safeCallback(AnalysisState.Error("请先配置 API Key"))
-                    return@launch
-                }
-
-                val clips = repository.getUnanalyzedClips(BATCH_SIZE)
-                if (clips.isEmpty()) {
-                    safeCallback(AnalysisState.Done(0))
-                    return@launch
-                }
-
-                val inputs = mutableListOf<AIClient.VideoInput>()
-                val timestamps = mutableListOf<String>()
-                val validClips = mutableListOf<com.lifelog.camera.data.local.entity.VideoClipEntity>()
-
-                for ((idx, clip) in clips.withIndex()) {
-                    val file = File(clip.localPath)
-                    if (!file.exists()) continue
-
-                    val time = TimeUtils.formatTime(clip.capturedAt)
-
-                    val input = if (file.extension.equals("mp4", ignoreCase = true)) {
-                        AIClient.VideoInput.VideoFile(file.absolutePath)
-                    } else {
-                        val frames = keyframeExtractor.readAllFrames(file)
-                        if (frames.isEmpty()) continue
-                        AIClient.VideoInput.Frames(frames)
-                    }
-
-                    inputs.add(input)
-                    timestamps.add(time)
-                    validClips.add(clip)
-                    safeCallback(AnalysisState.Extracting(idx + 1, clips.size))
-                }
-
-                if (inputs.isEmpty()) {
-                    safeCallback(AnalysisState.Error("没有有效视频"))
-                    return@launch
-                }
-
-                safeCallback(AnalysisState.Analyzing)
-                val result = aiClient.analyzeRpg(inputs, timestamps, config)
-
-                result.onSuccess { rpgResults ->
-                    if (rpgResults.isEmpty()) {
-                        CrashLogger.w(TAG, "AI 返回空结果，视频保持未分析状态")
-                        safeCallback(AnalysisState.Error("AI 未识别到活动，请重试"))
-                        return@onSuccess
-                    }
-                    // 累加 delta 到现有角色状态
-                    val latestStats = repository.getLatestCharacterStats()
-                    val prevHp = latestStats?.hp ?: 50
-                    val prevMp = latestStats?.mp ?: 50
-                    val prevMood = latestStats?.mood ?: 50
-                    val prevMastery = latestStats?.mastery ?: 50
-
-                    var curHp = prevHp; var curMp = prevMp
-                    var curMood = prevMood; var curMastery = prevMastery
-
-                    // 只处理有对应视频的结果（防止 AI 返回多余数据映射到第一个视频）
-                    rpgResults.take(validClips.size).forEachIndexed { idx, r ->
-                        val clip = validClips[idx]
-                        curHp = (curHp + r.stats.hp).coerceIn(10, 100)
-                        curMp = (curMp + r.stats.mp).coerceIn(10, 100)
-                        curMood = (curMood + r.stats.mood).coerceIn(10, 100)
-                        curMastery = (curMastery + r.stats.mastery).coerceIn(10, 100)
-
-                        val entity = com.lifelog.camera.data.local.entity.CharacterStatsEntity(
-                            timestamp = clip.capturedAt,
-                            hp = curHp, mp = curMp,
-                            mood = curMood, mastery = curMastery,
-                            clipId = clip.id
-                        )
-                        repository.saveCharacterStats(entity)
-                    }
-
-                    // 聚合 + 更新技能熟练度（30min 冷却 + 练习时长）
-                    val now = System.currentTimeMillis()
-                    val mergedSkills = RpgAnalyzer.mergeSkillGains(rpgResults)
-                    val COOLDOWN_MS = 30 * 60 * 1000L  // 30 分钟冷却
-
-                    mergedSkills.forEach { (name, skill) ->
-                        val existing = repository.getSkillByName(name)
-                        if (existing != null) {
-                            // 练习时长每次检测都 +2min
-                            val newPm = existing.practiceMinutes + 2
-                            // 经验仅在冷却结束后累积
-                            val canGainExp = now - existing.lastExpGainAt >= COOLDOWN_MS
-                            val newExp = if (canGainExp) existing.exp + skill.expGain else existing.exp
-                            val newLastExpGainAt = if (canGainExp) now else existing.lastExpGainAt
-
-                            repository.upsertSkill(existing.copy(
-                                exp = newExp,
-                                displayName = skill.display.ifBlank { existing.displayName },
-                                practiceMinutes = newPm,
-                                lastExpGainAt = newLastExpGainAt,
-                                lastUsedAt = now
-                            ))
-                        } else {
-                            // 新技能：先加初始经验 + 2min 练习时长
-                            repository.upsertSkill(
-                                com.lifelog.camera.data.local.entity.SkillProficiencyEntity(
-                                    skillName = name,
-                                    displayName = skill.display.ifBlank { name },
-                                    exp = skill.expGain,
-                                    practiceMinutes = 2,
-                                    lastExpGainAt = now,
-                                    lastUsedAt = now
-                                )
-                            )
-                        }
-                    }
-
-                    // 保存新发现技能
-                    val todayStart = TimeUtils.getDayStart()
-                    val todayEnd = TimeUtils.getDayEnd()
-                    val existingDiscovered = repository.getTodayDiscoveredSkills(todayStart, todayEnd)
-                    rpgResults.flatMap { it.newSkills }.forEach { skillName ->
-                        if (existingDiscovered.none { it.skillName == skillName }) {
-                            repository.insertDiscoveredSkill(
-                                com.lifelog.camera.data.local.entity.DiscoveredSkillEntity(
-                                    skillName = skillName,
-                                    displayName = skillName,
-                                    discoveredAt = System.currentTimeMillis(),
-                                    clipId = validClips.firstOrNull()?.id ?: 0
-                                )
-                            )
-                        }
-                    }
-
-                    // 保存活动标签（日志 Tab 展示用）
-                    val labels = rpgResults.mapIndexed { idx, r ->
-                        val clip = validClips.getOrElse(idx) { validClips.first() }
-                        com.lifelog.camera.data.local.entity.ActivityLabelEntity(
-                            clipId = clip.id,
-                            timestamp = clip.capturedAt,
-                            category = r.category,
-                            behavior = r.activity.lowercase().replace(" ", "_"),
-                            description = r.activity,
-                            confidence = 0.8f
-                        )
-                    }
-                    repository.saveLabels(labels)
-
-                    // 标记已分析
-                    repository.markAnalyzed(validClips.map { it.id })
-                    safeCallback(AnalysisState.Done(rpgResults.size))
-                }
-
-                result.onFailure { e ->
-                    safeCallback(AnalysisState.Error(e.message ?: "RPG 分析失败"))
-                }
-            } catch (e: Exception) {
-                CrashLogger.e(TAG, "RPG 分析流水线异常: ${e.message}", e)
-                safeCallback(AnalysisState.Error(e.message ?: "未知错误"))
-            }
-        }
-    }
-
-    // ── RPG 模式重新分析今天全部视频 ──
-
-    fun reanalyzeAllRpg(onState: (AnalysisState) -> Unit = {}) {
-        if (job?.isActive == true) {
-            CrashLogger.w(TAG, "分析已在运行中，忽略重复请求")
-            return
-        }
-
-        CrashLogger.i(TAG, "========== RPG 重新分析今日全部视频 ==========")
-        _isRunning.value = true
-        _lastResult.value = null
-        val safeCallback = safeStateCallback(onState)
-        job = scope.launch {
-            try {
-                val (dayStart, dayEnd) = TimeUtils.getTodayRange()
-                val clips = repository.getTodayClips(dayStart, dayEnd)
-                CrashLogger.i(TAG, "今日视频总数: ${clips.size}")
-
-                if (clips.isEmpty()) {
-                    safeCallback(AnalysisState.Done(0))
-                    return@launch
-                }
-
-                val config = apiPreferences.get()
-                CrashLogger.i(TAG, "API 配置: baseUrl=${config.baseUrl}, hasKey=${config.apiKey.isNotBlank()}")
-                if (!config.isValid) {
-                    CrashLogger.w(TAG, "API Key 未配置，终止分析")
-                    safeCallback(AnalysisState.Error("请先配置 API Key"))
-                    return@launch
-                }
-
-                // 重置所有视频的分析状态
-                repository.resetAnalyzed(clips.map { it.id })
-                CrashLogger.i(TAG, "已重置 ${clips.size} 个视频的分析状态")
-
-                // 复用 RPG 流水线核心逻辑（提取帧 → AI RPG 分析 → 保存）
-                val inputs = mutableListOf<AIClient.VideoInput>()
-                val timestamps = mutableListOf<String>()
-                val validClips = mutableListOf<com.lifelog.camera.data.local.entity.VideoClipEntity>()
-
-                for ((idx, clip) in clips.withIndex()) {
-                    val file = File(clip.localPath)
-                    CrashLogger.i(TAG, "  [${idx+1}/${clips.size}] path=${clip.localPath}, exists=${file.exists()}, size=${if(file.exists()) file.length() else -1}")
-                    if (!file.exists()) {
-                        CrashLogger.w(TAG, "  文件不存在，跳过")
-                        continue
-                    }
-
-                    val time = TimeUtils.formatTime(clip.capturedAt)
-
-                    val input = if (file.extension.equals("mp4", ignoreCase = true)) {
-                        AIClient.VideoInput.VideoFile(file.absolutePath)
-                    } else {
-                        val frames = keyframeExtractor.readAllFrames(file)
-                        if (frames.isEmpty()) continue
-                        AIClient.VideoInput.Frames(frames)
-                    }
-                    inputs.add(input)
-                    timestamps.add(time)
-                    validClips.add(clip)
-                    safeCallback(AnalysisState.Extracting(idx + 1, clips.size))
-                }
-
-                if (inputs.isEmpty()) {
-                    CrashLogger.w(TAG, "没有有效视频输入，终止分析")
-                    // 恢复已重置的分析状态
-                    repository.markAnalyzed(validClips.map { it.id })
-                    safeCallback(AnalysisState.Error("没有有效视频"))
-                    return@launch
-                }
-
-                CrashLogger.i(TAG, "输入准备完成: ${inputs.size} 个视频有效，发送 RPG 分析请求...")
-                safeCallback(AnalysisState.Analyzing)
-                val result = aiClient.analyzeRpg(inputs, timestamps, config)
-
-                result.onSuccess { rpgResults ->
-                    if (rpgResults.isEmpty()) {
-                        CrashLogger.w(TAG, "AI 返回空结果，视频保持未分析状态")
-                        safeCallback(AnalysisState.Error("AI 未识别到活动，请重试"))
-                        return@onSuccess
-                    }
-                    // 累加 delta 到现有角色状态
-                    val latestStats2 = repository.getLatestCharacterStats()
-                    var curHp2 = latestStats2?.hp ?: 50
-                    var curMp2 = latestStats2?.mp ?: 50
-                    var curMood2 = latestStats2?.mood ?: 50
-                    var curMastery2 = latestStats2?.mastery ?: 50
-
-                    rpgResults.take(validClips.size).forEachIndexed { idx, r ->
-                        val clip = validClips[idx]
-                        curHp2 = (curHp2 + r.stats.hp).coerceIn(10, 100)
-                        curMp2 = (curMp2 + r.stats.mp).coerceIn(10, 100)
-                        curMood2 = (curMood2 + r.stats.mood).coerceIn(10, 100)
-                        curMastery2 = (curMastery2 + r.stats.mastery).coerceIn(10, 100)
-
-                        repository.saveCharacterStats(
-                            com.lifelog.camera.data.local.entity.CharacterStatsEntity(
-                                timestamp = clip.capturedAt, hp = curHp2,
-                                mp = curMp2, mood = curMood2,
-                                mastery = curMastery2, clipId = clip.id
-                            )
-                        )
-                    }
-
-                    // 聚合 + 更新技能
-                    val now = System.currentTimeMillis()
-                    val mergedSkills = RpgAnalyzer.mergeSkillGains(rpgResults)
-                    val COOLDOWN_MS = 30 * 60 * 1000L
-                    mergedSkills.forEach { (name, skill) ->
-                        val existing = repository.getSkillByName(name)
-                        if (existing != null) {
-                            val newPm = existing.practiceMinutes + 2
-                            val canGainExp = now - existing.lastExpGainAt >= COOLDOWN_MS
-                            val newExp = if (canGainExp) existing.exp + skill.expGain else existing.exp
-                            val newLastExpGainAt = if (canGainExp) now else existing.lastExpGainAt
-                            repository.upsertSkill(existing.copy(
-                                exp = newExp, displayName = skill.display.ifBlank { existing.displayName },
-                                practiceMinutes = newPm, lastExpGainAt = newLastExpGainAt, lastUsedAt = now
-                            ))
-                        } else {
-                            repository.upsertSkill(
-                                com.lifelog.camera.data.local.entity.SkillProficiencyEntity(
-                                    skillName = name, displayName = skill.display.ifBlank { name },
-                                    exp = skill.expGain, practiceMinutes = 2,
-                                    lastExpGainAt = now, lastUsedAt = now
-                                )
-                            )
-                        }
-                    }
-
-                    // 保存活动标签
-                    val labels = rpgResults.mapIndexed { idx, r ->
-                        val clip = validClips.getOrElse(idx) { validClips.first() }
-                        com.lifelog.camera.data.local.entity.ActivityLabelEntity(
-                            clipId = clip.id, timestamp = clip.capturedAt,
-                            category = r.category, behavior = r.activity.lowercase().replace(" ", "_"),
-                            description = r.activity, confidence = 0.8f
-                        )
-                    }
-                    repository.saveLabels(labels)
-
-                    // 保存新发现技能
-                    rpgResults.flatMap { it.newSkills }.forEach { skillName ->
-                        val existing = repository.getTodayDiscoveredSkills(
-                            com.lifelog.camera.util.TimeUtils.getDayStart(),
-                            com.lifelog.camera.util.TimeUtils.getDayEnd()
-                        )
-                        if (existing.none { it.skillName == skillName }) {
-                            repository.insertDiscoveredSkill(
-                                com.lifelog.camera.data.local.entity.DiscoveredSkillEntity(
-                                    skillName = skillName, displayName = skillName,
-                                    discoveredAt = now, clipId = validClips.firstOrNull()?.id ?: 0
-                                )
-                            )
-                        }
-                    }
-
-                    repository.markAnalyzed(validClips.map { it.id })
-                    safeCallback(AnalysisState.Done(rpgResults.size))
-                }
-
-                result.onFailure { e ->
-                    safeCallback(AnalysisState.Error(e.message ?: "RPG 分析失败"))
-                }
-            } catch (e: Exception) {
-                CrashLogger.e(TAG, "RPG 重新分析异常: ${e.message}", e)
-                safeCallback(AnalysisState.Error(e.message ?: "未知错误"))
-            }
-        }
-    }
-
-    // ── 重新分析今天全部视频 ──
-
-    fun reanalyzeAll(onState: (AnalysisState) -> Unit = {}) {
-        if (job?.isActive == true) {
-            CrashLogger.w(TAG, "分析已在运行中，忽略重复请求")
-            return
-        }
-
-        CrashLogger.i(TAG, "========== 重新分析今日全部视频 ==========")
-        _isRunning.value = true
-        _lastResult.value = null
-        val safeCallback = safeStateCallback(onState)
-        job = scope.launch {
-            try {
-                val (dayStart, dayEnd) = TimeUtils.getTodayRange()
-                val clips = repository.getTodayClips(dayStart, dayEnd)
-                CrashLogger.i(TAG, "今日视频总数: ${clips.size} (含已分析)")
-
-                if (clips.isEmpty()) {
-                    safeCallback(AnalysisState.Done(0))
-                    return@launch
-                }
-
-                // 重置所有视频的分析状态
-                val allIds = clips.map { it.id }
-                repository.resetAnalyzed(allIds)
-                CrashLogger.i(TAG, "已重置 ${allIds.size} 个视频的分析状态")
-
-                // 复用正常分析流程
-                val config = apiPreferences.get()
-                CrashLogger.i(TAG, "API 配置: baseUrl=${config.baseUrl}, hasKey=${config.apiKey.isNotBlank()}")
-                if (!config.isValid) {
-                    CrashLogger.w(TAG, "API Key 未配置，终止分析")
-                    safeCallback(AnalysisState.Error("请先配置 API Key"))
-                    return@launch
-                }
-
-                runAnalysisPipeline(clips, config, safeCallback)
-            } catch (e: Exception) {
-                CrashLogger.e(TAG, "重新分析异常: ${e.message}", e)
-                safeCallback(AnalysisState.Error(e.message ?: "未知错误"))
-            }
-        }
-    }
-
-    /** 共享的分析流水线（提取全部帧 → AI 分析 → 存储结果） */
-    private suspend fun runAnalysisPipeline(
-        clips: List<com.lifelog.camera.data.local.entity.VideoClipEntity>,
+    private suspend fun runPipeline(
+        clips: List<VideoClipEntity>,
         config: AIClient.ApiConfig,
-        onState: (AnalysisState) -> Unit
+        notify: (AnalysisState) -> Unit,
+        rpg: Boolean,
+        limit: Int = Int.MAX_VALUE
     ) {
-        // Step 2: 提取全部帧（不再只取 3 帧关键帧）
-        CrashLogger.i(TAG, "开始提取全部帧...")
-        onState(AnalysisState.Extracting(0, clips.size))
-
-        val inputs = mutableListOf<AIClient.VideoInput>()
-        val timestamps = mutableListOf<String>()
-        val validClipIds = mutableListOf<Long>()
-
-        for ((idx, clip) in clips.withIndex()) {
-            CrashLogger.i(TAG, "  [${idx+1}/${clips.size}] clip id=${clip.id}, path=${clip.localPath}")
-            val file = File(clip.localPath)
-            if (!file.exists()) {
-                CrashLogger.w(TAG, "  文件不存在: ${clip.localPath}")
-                continue
-            }
-            CrashLogger.i(TAG, "  文件大小: ${file.length()} bytes")
-
-            val cal = Calendar.getInstance().apply { timeInMillis = clip.capturedAt }
-            val time = "%02d:%02d".format(
-                cal.get(Calendar.HOUR_OF_DAY),
-                cal.get(Calendar.MINUTE)
-            )
-
-            val input = if (file.extension.equals("mp4", ignoreCase = true)) {
-                CrashLogger.i(TAG, "  检测到 MP4，直接作为视频输入 (${file.length()} bytes)")
-                AIClient.VideoInput.VideoFile(file.absolutePath)
-            } else {
-                val allFrames = keyframeExtractor.readAllFrames(file)
-                if (allFrames.isEmpty()) {
-                    CrashLogger.w(TAG, "  帧提取失败（文件为空或损坏）")
+        // A request contains exactly one clip: malformed, missing or extra results can
+        // never shift the mapping of later videos. Limit actual requests, not stale files.
+        var attempted = 0
+        var completed = 0
+        var failed = 0
+        for ((idx, clip) in clips.sortedWith(compareBy({ it.capturedAt }, { it.id })).withIndex()) {
+            if (attempted >= limit) break
+            if (rpg && repository.hasRpgAnalysis(clip.id)) continue
+            notify(AnalysisState.Extracting(idx + 1, clips.size))
+            try {
+                val input = makeInput(clip)
+                if (input == null) {
+                    failed++
                     continue
                 }
-                CrashLogger.i(TAG, "  全部帧提取成功: ${allFrames.size} 帧")
-                AIClient.VideoInput.Frames(allFrames)
-            }
-
-            inputs.add(input)
-            timestamps.add(time)
-            validClipIds.add(clip.id)
-            onState(AnalysisState.Extracting(idx + 1, clips.size))
-        }
-
-        CrashLogger.i(TAG, "输入准备完成: ${inputs.size}/${clips.size} 个视频有效")
-        if (inputs.isEmpty()) {
-            CrashLogger.w(TAG, "没有有效输入，终止分析")
-            onState(AnalysisState.Error("没有有效视频"))
-            return
-        }
-
-        // Step 3: AI 分析（分批发送，每批最多 3 个视频，避免超 token 限制）
-        val BATCH_SIZE = 3
-        val allActivities = mutableListOf<AIClient.ActivityResult>()
-        var batchIdx = 0
-
-        for (batchStart in inputs.indices step BATCH_SIZE) {
-            val batchEnd = minOf(batchStart + BATCH_SIZE, inputs.size)
-            val batchInputs = inputs.subList(batchStart, batchEnd)
-            val batchTimes = timestamps.subList(batchStart, batchEnd)
-
-            batchIdx++
-            CrashLogger.i(TAG, "发送 AI 分析请求 第${batchIdx}批 (${batchInputs.size} 个视频)...")
-            onState(AnalysisState.Analyzing)
-
-            val result = aiClient.analyzeActivity(batchInputs, batchTimes, config)
-
-            result.onSuccess { activities ->
-                CrashLogger.i(TAG, "第${batchIdx}批分析成功: ${activities.size} 个活动")
-                allActivities.addAll(activities)
-            }.onFailure { e ->
-                CrashLogger.e(TAG, "第${batchIdx}批分析失败: ${e.message}")
-                // 单批失败不终止全部，继续下一批
-            }
-        }
-
-        // 合并所有批次结果
-        val activities = allActivities
-        if (activities.isEmpty()) {
-            CrashLogger.w(TAG, "所有批次均未识别到活动")
-            onState(AnalysisState.Error("AI 未识别到活动，请重试"))
-            return
-        }
-
-        // Step 4: 存储结果
-        val labels = activities.mapIndexed { idx, act ->
-            val clipId = validClipIds.getOrElse(idx) { 0L }
-            val clipEntity = clips.find { it.id == clipId }
-            val cal = Calendar.getInstance().apply {
-                if (clipEntity != null) {
-                    timeInMillis = clipEntity.capturedAt
+                attempted++
+                notify(AnalysisState.Analyzing)
+                val time = TimeUtils.formatTime(clip.capturedAt)
+                if (rpg) {
+                    val result = singleValidResult(
+                        aiClient.analyzeRpg(listOf(input), listOf(time), config).getOrThrow()
+                    ) { it.activity.isNotBlank() }
+                    if (result == null) {
+                        failed++
+                        continue
+                    }
+                    if (commitRpg(clip, result)) completed++
+                } else {
+                    val result = singleValidResult(
+                        aiClient.analyzeActivity(listOf(input), listOf(time), config).getOrThrow()
+                    ) { it.description.isNotBlank() && it.confidence.isFinite() && it.confidence in 0f..1f }
+                    if (result == null) {
+                        failed++
+                        continue
+                    }
+                    if (commitDiary(clip, result)) completed++
                 }
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed++
+                CrashLogger.w(TAG, "clip ${clip.id} 分析失败: ${e.javaClass.simpleName}")
             }
-            val parts = act.time.split(":")
-            if (parts.size == 2) {
-                cal.set(Calendar.HOUR_OF_DAY, parts[0].toIntOrNull() ?: 0)
-                cal.set(Calendar.MINUTE, parts[1].toIntOrNull() ?: 0)
-            }
-            ActivityLabelEntity(
-                clipId = clipId,
-                timestamp = cal.timeInMillis,
-                category = act.category,
-                behavior = act.behavior,
-                description = act.description,
-                confidence = act.confidence
-            )
         }
-        repository.saveLabels(labels)
-        repository.markAnalyzed(validClipIds)
-        CrashLogger.i(TAG, "结果已保存: ${labels.size} 标签, ${validClipIds.size} 视频标记为已分析")
-        onState(AnalysisState.Done(activities.size))
+        if (failed > 0) {
+            notify(AnalysisState.Error("已完成 ${completed} 条，${failed} 条未成功（原记录保留，可重试）"))
+        } else {
+            notify(AnalysisState.Done(completed))
+        }
     }
 
-    /** 包装回调：更新持久状态 + 防 UI 销毁异常，确保后台分析继续 */
-    private fun safeStateCallback(
-        original: (AnalysisState) -> Unit
-    ): (AnalysisState) -> Unit = { state ->
-        // 更新持久状态（ViewModel 重建后可读取）
+    private suspend fun commitDiary(clip: VideoClipEntity, result: AIClient.ActivityResult): Boolean =
+        repository.inTransaction {
+            val current = repository.getClipById(clip.id) ?: return@inTransaction false
+            if (!File(current.localPath).isFile) return@inTransaction false
+            // Timestamp is from the local capture record, never a model prediction.
+            repository.replaceLabels(clip.id, listOf(ActivityLabelEntity(
+                clipId = clip.id, timestamp = current.capturedAt,
+                category = result.category, behavior = result.behavior,
+                description = result.description, confidence = result.confidence
+            )))
+            repository.markAnalyzed(listOf(clip.id))
+            true
+        }
+
+    private suspend fun commitRpg(clip: VideoClipEntity, result: RpgAnalysisResult): Boolean =
+        repository.inTransaction {
+            val current = repository.getClipById(clip.id) ?: return@inTransaction false
+            if (!File(current.localPath).isFile || repository.hasRpgAnalysis(clip.id)) return@inTransaction false
+            val latest = repository.getLatestCharacterStats()
+            val stats = result.stats
+            fun adjust(value: Int?, delta: Int): Int = ((value ?: 50) + delta.coerceIn(-100, 100)).coerceIn(10, 100)
+            repository.saveCharacterStats(CharacterStatsEntity(
+                timestamp = current.capturedAt, clipId = clip.id,
+                hp = adjust(latest?.hp, stats.hp), mp = adjust(latest?.mp, stats.mp),
+                mood = adjust(latest?.mood, stats.mood), mastery = adjust(latest?.mastery, stats.mastery)
+            ))
+            val now = System.currentTimeMillis()
+            RpgAnalyzer.mergeSkillGains(listOf(result)).values.filter { it.name.isNotBlank() }.forEach { skill ->
+                val existing = repository.getSkillByName(skill.name)
+                val gain = skill.expGain.coerceIn(0, 100)
+                if (existing == null) {
+                    repository.upsertSkill(SkillProficiencyEntity(
+                        skillName = skill.name, displayName = skill.display, exp = gain,
+                        practiceMinutes = 2, lastExpGainAt = now, lastUsedAt = now
+                    ))
+                } else {
+                    val canGainExp = now - existing.lastExpGainAt >= SKILL_COOLDOWN
+                    repository.upsertSkill(existing.copy(
+                        exp = (existing.exp.toLong() + if (canGainExp) gain else 0).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        displayName = skill.display.ifBlank { existing.displayName },
+                        practiceMinutes = (existing.practiceMinutes.toLong() + 2).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        lastExpGainAt = if (canGainExp) now else existing.lastExpGainAt,
+                        lastUsedAt = now
+                    ))
+                }
+            }
+            val knownSkills = repository.getTodayDiscoveredSkills(TimeUtils.getDayStart(), TimeUtils.getDayEnd())
+                .map { it.skillName }.toMutableSet()
+            result.newSkills.filter { it.isNotBlank() }.distinct().forEach { name ->
+                if (knownSkills.add(name)) repository.insertDiscoveredSkill(DiscoveredSkillEntity(
+                    skillName = name, displayName = name, discoveredAt = now, clipId = clip.id
+                ))
+            }
+            // The diary label is richer; never replace its existing result with RPG output.
+            if (!current.analyzed) repository.replaceLabels(clip.id, listOf(ActivityLabelEntity(
+                clipId = clip.id, timestamp = current.capturedAt, category = result.category,
+                behavior = result.activity.lowercase().replace(" ", "_"),
+                description = result.activity, confidence = 0.8f
+            )))
+            // This durable marker, stats, XP and labels commit together or roll back.
+            repository.markRpgAnalyzed(clip.id)
+            true
+        }
+
+    private fun safeStateCallback(original: (AnalysisState) -> Unit): (AnalysisState) -> Unit = { state ->
         _lastResult.value = state
         _isRunning.value = state !is AnalysisState.Done && state !is AnalysisState.Error
-        // 通知 UI（可能已销毁，try-catch 保护）
-        try {
-            original(state)
-        } catch (e: Exception) {
-            CrashLogger.w(TAG, "状态回调异常（UI 可能已销毁），分析继续: ${e.message}")
+        try { original(state) } catch (e: Exception) {
+            CrashLogger.w(TAG, "状态回调异常: ${e.javaClass.simpleName}")
         }
     }
-
-    // ── 生成日报 ──
 
     suspend fun generateDailyReport(): Result<String> {
-        val config = apiPreferences.get()
-        if (!config.isValid) return Result.failure(Exception("请先配置 API Key"))
-
-        val (dayStart, dayEnd) = TimeUtils.getTodayRange()
-        val labels = repository.getLabelsByDate(dayStart, dayEnd)
-        if (labels.isEmpty()) return Result.success("暂无今日活动记录。")
-
-        val activities = labels.map { label ->
-            AIClient.ActivityResult(
-                time = TimeUtils.formatTime(label.timestamp),
-                category = label.category,
-                behavior = label.behavior,
-                description = label.description,
-                confidence = label.confidence
-            )
-        }
-
-        return aiClient.generateReport(activities, config)
+        val (start, end) = TimeUtils.getTodayRange()
+        return generateDailyReport(repository.getLabelsByDate(start, end))
     }
 
+    suspend fun generateDailyReport(labels: List<ActivityLabelEntity>): Result<String> {
+        val config = apiPreferences.get()
+        if (!config.isValid) return Result.failure(Exception("请先配置 API"))
+        if (labels.isEmpty()) return Result.success("暂无今日活动记录。")
+        val activities = labels.sortedBy { it.timestamp }.map { label ->
+            AIClient.ActivityResult(
+                TimeUtils.formatTime(label.timestamp), label.category, label.behavior, label.description, label.confidence
+            )
+        }
+        return aiClient.generateReport(activities, config)
+    }
 }

@@ -14,6 +14,7 @@ import com.lifelog.camera.MainActivity
 import com.lifelog.camera.data.model.PipelineState
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
 import javax.inject.Inject
 
 /**
@@ -31,7 +32,7 @@ class CompanionService : Service() {
 
     companion object {
         const val CHANNEL_ID = "companion_pipeline"
-        const val NOTIFICATION_ID = 1002
+        const val NOTIFICATION_ID = 1003
 
         fun start(context: Context) {
             val intent = Intent(context, CompanionService::class.java)
@@ -60,11 +61,18 @@ class CompanionService : Service() {
         // 取消旧的 collector, 避免重复订阅
         collectJob?.cancel()
         collectJob = scope.launch {
-            pipeline.state.collect { state ->
+            pipeline.state.collectLatest { state ->
                 when (state) {
-                    is PipelineState.Idle -> {}
+                    is PipelineState.Idle -> {
+                        // Service can begin collecting before Step 1 publishes its state.
+                        delay(1000)
+                        if (pipeline.state.value is PipelineState.Idle) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
+                    }
                     is PipelineState.Done -> {
-                        updateNotification("生成完成!")
+                        updateNotification(if (state.resultPath.isBlank()) "生成失败: 无有效结果" else "生成完成!")
                         delay(1500)
                         // 确认状态未变 (用户可能已触发新管线)
                         if (pipeline.state.value is PipelineState.Done) {
@@ -94,7 +102,7 @@ class CompanionService : Service() {
             }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
